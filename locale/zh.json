@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "前台阻塞拦截",
-    "description": "拒绝会把整个回合卡住的调用——长时间的前台 sleep、follow 模式的日志读取、开发服务器、轮询循环和超长阻塞等待——并提示改用 run_in_background 配 job_output。阈值可在补丁层配置；检测基于模式匹配，bash -c、命令替换这类嵌套写法识别不了。"
+    "description": "拒绝会把整个回合卡住的调用——长时间的前台 sleep、follow 模式的日志读取、开发服务器、轮询循环和超长阻塞等待——并提示改用 run_in_background 配 job_output。"
   }
 }

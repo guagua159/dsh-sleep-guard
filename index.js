@@ -74,6 +74,36 @@ const LOG_LIMIT = 100;
 const LOG_GAP_MS = 1000;
 
 /**
+ * Longest prompt section this plugin will inject, in characters.
+ *
+ * A prompt section is paid on every request of every session, so it is the most
+ * expensive text the plugin writes. Enforcement lives in the denial message,
+ * which is paid only when a refusal actually happens; the section only has to
+ * say what the model should do *before* acting. This bound keeps a future edit
+ * from turning it into a manual — the same failure another guard plugin hit when
+ * its section grew to 3012 characters, about seven times the largest official
+ * tool section.
+ */
+export const PROMPT_MAX_CHARS = 420;
+
+/**
+ * The rule the model sees before it acts.
+ *
+ * Prevention, not enforcement: the guard already refuses, but every refusal
+ * costs a round trip. Saying the rule up front keeps that rare. It names the
+ * shapes and the alternative, and stops — the reasoning belongs in the refusal,
+ * not in a section paid on every request.
+ */
+const PROMPT_TEXT = [
+    'Do not wait in the foreground: `sleep N`, `tail -f`, `watch`, unbounded `ping`,',
+    'dev servers and polling loops freeze the step until they end. Start long work',
+    'with `run_in_background: true` and collect it with `job_output`, or end the turn',
+    'and let the completion notice wake you. Do not start interactive commands',
+    '(`sudo` without `-n`, `ssh` without `BatchMode`, editors, REPLs, `-it`) — nothing',
+    'can answer their prompt.',
+].join(' ');
+
+/**
  * Refusal number at which the message stops assuming a one-off mistake.
  *
  * Three is the point where "I typed a long sleep" has usually become "I want to
@@ -564,6 +594,143 @@ function devServerReason(word, args) {
 const START_SLEEP = /(?:^|[;&|({\n]|\s)Start-Sleep(?=\s|$)([^\n;|&}]*)/giu;
 
 /**
+ * Commands that stop and wait for a person instead of returning on their own.
+ *
+ * A different failure from a sleep: the delay has no end, and the prompt is
+ * usually invisible — the agent sees a call that simply never returns. `sudo`
+ * without `-n` asks for a password on a terminal nobody reads; `ssh` without
+ * `BatchMode` asks the same; `vim` and `less` wait for keystrokes.
+ *
+ * Recognised by the command word plus the flag that would make it
+ * non-interactive. The `safe` list holds only flags that genuinely remove the
+ * prompt; anything absent is refused rather than guessed at.
+ */
+const INTERACTIVE_TOOLS = new Map([
+    ['sudo', { safe: [/^-n$/u, /^--non-interactive$/u], why: '`sudo` waits for a password' }],
+    ['ssh', { safe: [/^-o$/u, /^-T$/u], why: '`ssh` waits for a password or host-key answer' }],
+    ['scp', { safe: [/^-o$/u], why: '`scp` waits for a password or host-key answer' }],
+    ['sftp', { safe: [/^-o$/u], why: '`sftp` waits for a password' }],
+    ['less', { safe: [/^-[A-Za-z]*F[A-Za-z]*$/u, /^--quit-if-one-screen$/u], why: '`less` waits for keystrokes' }],
+    ['more', { safe: [], why: '`more` waits for keystrokes' }],
+    ['vi', { safe: [], why: '`vi` is a full-screen editor' }],
+    ['vim', { safe: [], why: '`vim` is a full-screen editor' }],
+    ['nvim', { safe: [], why: '`nvim` is a full-screen editor' }],
+    ['nano', { safe: [], why: '`nano` is a full-screen editor' }],
+    ['emacs', { safe: [/^--batch$/u], why: '`emacs` at a terminal waits for keystrokes' }],
+    ['top', { safe: [/^-b$/u, /^--batch-mode$/u], why: '`top` runs a full-screen display' }],
+    ['htop', { safe: [], why: '`htop` runs a full-screen display' }],
+    ['man', { safe: [], why: '`man` opens a pager' }],
+]);
+
+/**
+ * Interpreters whose bare form reads stdin forever.
+ *
+ * Handled apart from {@link INTERACTIVE_TOOLS} because the decision is not a flag
+ * lookup: `node test/x.mjs` and `python setup.py` run a file and exit, which is
+ * exactly what a batch call looks like. Only the form with no script argument
+ * waits.
+ */
+const INTERPRETERS = new Set(['node', 'python', 'python3', 'irb', 'psql', 'mysql', 'redis-cli', 'sqlite3', 'ghci']);
+
+/** Flags that put an interpreter in batch mode instead of a REPL. */
+const BATCH_FLAGS = new Set([
+    '-c', '--command', '--eval', '-e', '-m', '--module', '-p', '--print',
+    '-f', '--file', '--execute', '-q', '--quiet', '-batch', '--batch',
+    '-V', '--version', '-h', '--help', '--version',
+]);
+
+/**
+ * Interpreters that take a database or module name as their first argument and
+ * still open a prompt — `psql mydb` connects and waits, it does not run a file.
+ *
+ * They are excluded from the "a bare non-flag argument means batch" shortcut,
+ * which is right for `node script.mjs` and wrong here.
+ */
+const PROMPT_WITH_ARGUMENT = new Set(['psql', 'mysql', 'redis-cli', 'sqlite3', 'ghci', 'irb']);
+
+/** Flags that make a file command ask before each action. */
+const CONFIRM_FLAGS = [/^-i$/u, /^--interactive$/u];
+
+/** Commands whose `-i` prompts before each action. */
+const CONFIRM_TOOLS = new Set(['rm', 'cp', 'mv', 'ln']);
+
+/**
+ * The first word of a segment, before any wrapper is skipped.
+ *
+ * `commandOf` steps over `sudo` to reach the command it runs, which is right for
+ * a delay — `sudo sleep 300` blocks because of the sleep — but wrong for an
+ * interactive check, where `sudo` itself is the thing that prompts. The
+ * wrapper's own flags are still needed, so this returns the bare word and its
+ * arguments without following it anywhere.
+ *
+ * @param {string} segment
+ * @returns {{ word: string, args: string[] } | null}
+ */
+function headOf(segment) {
+    const words = stripAssignment(segment).split(/\s+/u).filter(word => word !== '');
+    let i = 0;
+    while (i < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/u.test(words[i])) i += 1;
+    if (i >= words.length) return null;
+    return { word: basename(words[i]), args: words.slice(i + 1) };
+}
+
+/**
+ * The reason a command waits for a person, if any.
+ *
+ * @param {string} segment - one simple command, quote-stripped.
+ * @returns {string | null} a reason, or null when the command runs unattended.
+ */
+function interactiveReason(segment) {
+    const parsed = headOf(segment);
+    if (parsed === null) return null;
+    const { word, args } = parsed;
+
+    const tool = INTERACTIVE_TOOLS.get(word);
+    if (tool !== undefined) {
+        // `--version` / `--help` print and return for every one of these.
+        if (hasArg(args, SHORT_CIRCUIT)) return null;
+        if (tool.safe.some(pattern => hasArg(args, [pattern]))) return null;
+        return tool.why;
+    }
+
+    if (CONFIRM_TOOLS.has(word) && hasArg(args, CONFIRM_FLAGS)) {
+        return `\`${word} -i\` asks before each action`;
+    }
+
+    // An interpreter asked to run a file exits when the file ends; only a form with
+    // no script and no batch flag reads stdin. `node test/x.mjs` and `python
+    // setup.py` are batch; a database client given a name is not — it connects and
+    // waits for input.
+    if (INTERPRETERS.has(word)) {
+        if (hasArg(args, SHORT_CIRCUIT)) return null;
+        const first = args.find(arg => arg !== '');
+        if (first === undefined) return `an interactive \`${word}\` reads stdin forever`;
+        if (BATCH_FLAGS.has(first)) return null;
+        const prompts = PROMPT_WITH_ARGUMENT.has(word);
+        // A bare script argument runs a file and exits, unless this client treats
+        // its first argument as a database to open.
+        if (!first.startsWith('-') && !prompts) return null;
+        if (/^-i$/u.test(first) || /^--interactive$/u.test(first)) {
+            return `\`${word} -i\` starts an interactive session`;
+        }
+        if (prompts) return `\`${word}\` without a batch flag opens a prompt`;
+        // Unknown flag: the run may still be a script (`-X utf8 file.py`), so this
+        // fails open rather than refusing a batch invocation.
+        return null;
+    }
+
+    // `docker run/exec -it` hands the container the terminal.
+    if (word === 'docker' || word === 'podman') {
+        const verb = args.find(arg => !arg.startsWith('-')) ?? '';
+        if ((verb === 'run' || verb === 'exec') && hasArg(args, [/^-[a-z]*i[a-z]*$/u, /^--interactive$/u])) {
+            return `\`${word} ${verb} -i\` attaches an interactive terminal`;
+        }
+    }
+
+    return null;
+}
+
+/**
  * A `for`/`while`/`until` loop body that reaches a foreground `sleep N`.
  *
  * `segments()` runs first and splits `do sleep 30; done` at its separators, so
@@ -670,6 +837,41 @@ function waitReason(toolName, args, maxWaitMs) {
 }
 
 /**
+ * Prefix on every reason `findInteractive` returns.
+ *
+ * The two classes need different handling — a delay is excused by
+ * `run_in_background`, an interactive command is not — so the caller has to be
+ * able to tell them apart without re-parsing prose. The prefix is a marker, not
+ * part of the sentence shown to the model.
+ */
+export const INTERACTIVE_PREFIX = 'interactive: ';
+
+/**
+ * Find the reason a command waits for a person, if any.
+ *
+ * Split from `findBlocking` because the two classes are exempted differently:
+ * `run_in_background` excuses a delay, but not an interactive command — a
+ * background job has no stdin, so the prompt hangs invisibly and the agent waits
+ * for a completion notice that cannot arrive.
+ *
+ * The returned reason carries {@link INTERACTIVE_PREFIX} so `findBlocking` and
+ * the guard can tell it apart from a delay.
+ *
+ * @param {string} command - the raw shell command.
+ * @returns {string | null} a prefixed reason, or null when nothing prompts.
+ */
+export function findInteractive(command) {
+    if (typeof command !== 'string' || command === '') return null;
+    const scoped = command.length > MAX_SCAN_CHARS ? command.slice(0, MAX_SCAN_CHARS) : command;
+    const text = stripQuoted(dropRedirections(dropHeredocs(dropHereStrings(scoped))));
+    for (const { text: body } of segments(text)) {
+        const reason = interactiveReason(body);
+        if (reason !== null) return `${INTERACTIVE_PREFIX}${reason}`;
+    }
+    return null;
+}
+
+/**
  * Find the reason a command would block the turn, if any.
  *
  * @param {string} command - the raw shell command.
@@ -768,6 +970,13 @@ export function findBlocking(command, minSeconds = MIN_SECONDS, platform = proce
  * @returns {string} one sentence naming the next step.
  */
 function guidanceFor(reason) {
+    // An interactive command needs the flag that removes the prompt; sending it to
+    // the background would hang it instead of fixing it, so this comes first.
+    if (reason.startsWith(INTERACTIVE_PREFIX)) {
+        return 'Make it non-interactive — pass the flag that removes the prompt '
+            + '(`sudo -n`, `ssh -o BatchMode=yes`, `python -c`, `psql -c`, `docker run -d`) — '
+            + 'or drop it if it only prints and is not needed.';
+    }
     // `watch date` says "loop" too, so the watch case is checked before the loop
     // case; the two need different advice, and the word overlap is unavoidable.
     if (reason.includes('watch')) {
@@ -818,6 +1027,33 @@ function guidanceFor(reason) {
  */
 export function apply(ctx, config) {
     const { shellTools, minSeconds, maxWaitMs } = resolveSettings(config);
+    // Prevention first: state the rule so the guard rarely has to fire. The seam
+    // is optional — a host without `systemPrompt` keeps enforcement and loses only
+    // this hint, which is why it is not in `inject`.
+    const sectionDisposers = [];
+    try {
+        const systemPrompt = ctx.systemPrompt;
+        if (typeof systemPrompt?.section === 'function') {
+            const order = typeof systemPrompt.getSectionOrder === 'function'
+                ? systemPrompt.getSectionOrder('TOOL') + 1
+                : undefined;
+            const disposer = systemPrompt.section({
+                name: 'dsh-sleep-guard:foreground-waits',
+                ...(order === undefined ? {} : { order }),
+                text: () => PROMPT_TEXT,
+            });
+            if (typeof disposer === 'function') sectionDisposers.push(disposer);
+        }
+    } catch {
+        // A host without the prompt seam must not lose the guard over a hint.
+    }
+    // Cordis collects what `apply` returns; this row returns the guard's disposer,
+    // so the section's is chained onto it or it would outlive an unload.
+    const releaseSections = () => {
+        for (const dispose of sectionDisposers) {
+            try { dispose(); } catch { /* unloading must not throw */ }
+        }
+    };
     // Refusal logging is deliberately bounded: a guard that fires in a loop must
     // not turn the session log into a megabyte of one-line warnings. Two limits
     // apply, both per mount — a total cap and a minimum gap between lines.
@@ -854,7 +1090,7 @@ export function apply(ctx, config) {
                 + 'failing, so change the approach rather than the wording.'
             : '';
     };
-    return ctx.tools.guard((exec) => {
+    const guardDisposer = ctx.tools.guard((exec) => {
         try {
             const toolName = typeof exec?.name === 'string' ? exec.name : '';
             const args = exec?.arguments;
@@ -869,14 +1105,24 @@ export function apply(ctx, config) {
                     + `job_output({ wait: false }) between steps and decide again.${countTail()}`;
             }
             if (!shellTools.has(toolName)) return undefined;
-            // A background job returns at once, so its delay costs nothing.
-            if (args.run_in_background === true) return undefined;
             // File contents are not part of this call; do not read or guess them.
             if (typeof args.script_path === 'string' && args.script_path !== '') return undefined;
-            const blocking = findBlocking(args.command, minSeconds);
+            const command = args.command;
+            // Two classes, exempted differently. A delay is excused by
+            // `run_in_background`, because the job returns at once. A command that
+            // waits for a person is not: a background job has no stdin, so it
+            // hangs, never settles, and never notifies.
+            const interactive = typeof command === 'string' ? findInteractive(command) : null;
+            const backgrounded = args.run_in_background === true;
+            const blocking = interactive !== null
+                ? interactive
+                : (backgrounded ? null : findBlocking(command, minSeconds));
             if (blocking === null) return undefined;
             note(blocking);
-            return `Refusing ${blocking}: it would hold the whole turn. `
+            const consequence = interactive !== null
+                ? 'a background job has no stdin'
+                : 'it would hold the whole turn';
+            return `Refusing ${blocking.replace(INTERACTIVE_PREFIX, '')}: ${consequence}. `
                 + `${guidanceFor(blocking)}${countTail()}`;
         } catch (error) {
             // A detector bug must never block an unrelated command, but it must
@@ -885,4 +1131,9 @@ export function apply(ctx, config) {
             return undefined;
         }
     });
+    // One disposer for the whole row: the guard's, plus the prompt section's.
+    return () => {
+        try { guardDisposer(); } catch { /* unloading must not throw */ }
+        releaseSections();
+    };
 }

@@ -32,6 +32,28 @@ A loop is checked before the per-segment pass, because splitting on `;` cuts `do
 
 A blocking wait spends the turn exactly like a foreground delay, so the two wait tools are bounded the same way. `job_output({ wait: true })` and `wait_agent` return as soon as their condition is met, so their `timeout_ms` is a ceiling rather than a planned delay — the limit is therefore generous (5 minutes) and does not forbid waiting. Exceeding it is refused with an instruction to shorten the ceiling or to read with `wait: false` between steps. `job_output` without `wait: true` returns at once and is never refused. The judge sees only the call, so a wait on a job that has already settled is refused too; the retry with a shorter ceiling then returns the output immediately.
 
+## What it refuses besides delays
+
+A command that stops and waits for a **person** is a different failure: the delay has no end, and the prompt is usually invisible — the call simply never returns. `sudo` without `-n` asks for a password on a terminal nobody reads, `ssh` without `BatchMode` asks the same, and editors, pagers, `top`, REPLs and `docker run -it` wait for keystrokes.
+
+These are refused **in the background as well**, unlike a delay. A background job has no stdin, so an interactive command there hangs silently: it never settles, so it never notifies, and the agent waits for a completion notice that cannot arrive.
+
+| Refused | Allowed by the flag that removes the prompt |
+| --- | --- |
+| `sudo …`, `ssh host …`, `scp`, `sftp` | `sudo -n`, `ssh -o BatchMode=yes`, `ssh -T` |
+| `less`, `more`, `man`, `vi`/`vim`/`nano`/`emacs`, `top`, `htop` | `less -F`, `emacs --batch`, `top -b` |
+| bare `node`, `python`, `irb`, `psql`, `mysql` | `node script.mjs`, `node -e`, `python setup.py`, `python -c`, `psql -c`, `psql -f` |
+| `rm -i`, `cp -i`, `mv -i` | `rm file`, `rm -rf build` |
+| `docker run -it`, `docker exec -it` | `docker run -d`, `docker exec box ls` |
+
+An interpreter given a script argument runs a file and exits, so it is allowed; a database client given a name instead connects and waits, so `psql mydb` is refused while `psql -c "…" mydb` is not.
+
+## The rule in the system prompt
+
+Enforcement alone costs a round trip on every mistake, so the plugin also adds one short section to the system prompt with `ctx.systemPrompt.section()`, naming the same shapes and the alternative before the model acts. It is capped at 420 characters by a test, because a prompt section is paid on every request of every session — an earlier version of this idea in another guard plugin grew to 3012 characters, roughly seven times the largest official tool section.
+
+The seam is optional: a host without `systemPrompt` keeps full enforcement and loses only the hint, and a `section()` that throws is caught so the guard still mounts. The section comes down with the guard on unload.
+
 ## What the refusal says
 
 Each refusal names a *direction* to try next, chosen by the shape of what was refused — a fixed delay, a polling loop, a follower, a server, a watch, or a wait ceiling. It deliberately does not name a replacement command. The guard sees one command and no context: a `sleep 300` may be waiting for a process, waiting for a service to come up, or may be padding that does not belong, and those three need different fixes. A concrete rewrite would be wrong in two of them, and a wrong instruction is worse than a general one because the agent follows it and then fails.
@@ -116,7 +138,7 @@ Two further bounds apply, both failing open. A command longer than 64 KiB is ana
 node test/test.mjs
 ```
 
-301 cases across detection, guard exemptions, config handling, blocked-wait bounds, loop bounds, refusal guidance, logging bounds, and a false-positive watch list; exit code 0 means all pass. `test/ab.mjs` measures the foreground-versus-background wall-clock difference and the guard's own per-call cost.
+348 cases across detection, guard exemptions, interactive commands, prompt bounds, config handling, blocked-wait bounds, loop bounds, refusal guidance, logging bounds, and a false-positive watch list; exit code 0 means all pass. `test/ab.mjs` measures the foreground-versus-background wall-clock difference and the guard's own per-call cost.
 ## License
 
 MIT

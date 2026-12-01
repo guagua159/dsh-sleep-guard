@@ -8,7 +8,50 @@
  * Exit code: 0 = all pass, 1 = at least one failure.
  */
 
-import { findBlocking, apply, name } from '../index.js';
+import { findBlocking, findInteractive, apply, name, PROMPT_MAX_CHARS } from '../index.js';
+
+/** Interactive cases: category, command line, expected verdict. */
+const INTERACTIVE = [
+    // A prompt has no end and cannot be answered by the harness.
+    ['sudo', 'sudo apt-get install -y foo', 'BLOCK'],
+    ['sudo', 'sudo -n apt-get update', 'ALLOW'],
+    ['sudo', 'sudo --version', 'ALLOW'],
+    ['ssh', 'ssh host uptime', 'BLOCK'],
+    ['ssh', 'ssh -o BatchMode=yes host uptime', 'ALLOW'],
+    ['ssh', 'ssh -T git@github.com', 'ALLOW'],
+    ['pager', 'less app.log', 'BLOCK'],
+    ['pager', 'less -F app.log', 'ALLOW'],
+    ['pager', 'man ls', 'BLOCK'],
+    ['editor', 'vim notes.txt', 'BLOCK'],
+    ['editor', 'vi notes.txt', 'BLOCK'],
+    ['editor', 'nano notes.txt', 'BLOCK'],
+    ['editor', 'emacs --batch -l x.el', 'ALLOW'],
+    ['monitor', 'top', 'BLOCK'],
+    ['monitor', 'top -b -n 1', 'ALLOW'],
+    // A REPL reads stdin forever; the one-shot forms do not.
+    ['repl', 'python', 'BLOCK'],
+    ['repl', 'python3', 'BLOCK'],
+    ['repl', 'python -c "print(1)"', 'ALLOW'],
+    ['repl', 'python -m json.tool x.json', 'ALLOW'],
+    ['repl', 'node', 'BLOCK'],
+    ['repl', 'node -e "console.log(1)"', 'ALLOW'],
+    ['repl', 'psql mydb', 'BLOCK'],
+    ['repl', 'psql -c "select 1" mydb', 'ALLOW'],
+    // Confirmation flags.
+    ['confirm', 'rm -i file.txt', 'BLOCK'],
+    ['confirm', 'cp -i a b', 'BLOCK'],
+    ['confirm', 'rm file.txt', 'ALLOW'],
+    ['confirm', 'rm -rf build', 'ALLOW'],
+    // A container given the terminal.
+    ['container', 'docker run -it ubuntu bash', 'BLOCK'],
+    ['container', 'docker exec -it box sh', 'BLOCK'],
+    ['container', 'docker run -d nginx', 'ALLOW'],
+    ['container', 'docker exec box ls', 'ALLOW'],
+    // Ordinary commands and quoted text are untouched.
+    ['other', 'git status', 'ALLOW'],
+    ['other', 'echo "sudo vim file"', 'ALLOW'],
+    ['other', 'cd /tmp && vim notes.txt', 'BLOCK'],
+];
 
 /** Detector cases: category, command line, expected verdict. */
 const DETECT = [
@@ -443,6 +486,115 @@ for (const [category, command, expected, platform] of DETECT) {
     const passed = actual === expected;
     bump(category, passed);
     if (!passed) failures.push({ category, command, expected, actual, detail });
+}
+
+for (const [category, command, expected] of INTERACTIVE) {
+    let actual;
+    let detail = '';
+    try {
+        const reason = findInteractive(command);
+        actual = reason === null ? 'ALLOW' : 'BLOCK';
+        detail = reason ?? '';
+    } catch (error) {
+        actual = 'THREW';
+        detail = String(error?.message ?? error);
+    }
+    const passed = actual === expected;
+    bump(`interactive-${category}`, passed);
+    if (!passed) failures.push({ category: 'interactive', command, expected, actual, detail });
+}
+
+// A command that waits for a person is refused in the background too: a background
+// job has no stdin, so the prompt hangs and the completion notice never arrives.
+{
+    const mounted = mountGuard();
+    const CASES = [
+        ['foreground vim', { name: 'pwsh', arguments: { command: 'vim x.txt' } }, true],
+        ['background vim', { name: 'pwsh', arguments: { command: 'vim x.txt', run_in_background: true } }, true],
+        ['foreground sudo', { name: 'pwsh', arguments: { command: 'sudo apt install x' } }, true],
+        ['background sudo', { name: 'pwsh', arguments: { command: 'sudo apt install x', run_in_background: true } }, true],
+        ['background sleep', { name: 'pwsh', arguments: { command: 'sleep 300', run_in_background: true } }, false],
+        ['foreground sleep', { name: 'pwsh', arguments: { command: 'sleep 300' } }, true],
+    ];
+    for (const [label, exec, expectDeny] of CASES) {
+        const denial = mounted(exec);
+        const passed = (typeof denial === 'string') === expectDeny;
+        bump('interactive-exempt', passed);
+        if (!passed) {
+            failures.push({ category: 'interactive-exempt', command: label, expected: expectDeny ? 'DENY' : 'ALLOW', actual: typeof denial === 'string' ? 'DENY' : 'ALLOW', detail: String(denial ?? '') });
+        }
+    }
+
+    // The denial explains why backgrounding does not help here.
+    const blocked = mounted({ name: 'pwsh', arguments: { command: 'sudo apt install x', run_in_background: true } });
+    const explains = typeof blocked === 'string' && /no stdin/.test(blocked);
+    bump('interactive-exempt', explains);
+    if (!explains) failures.push({ category: 'interactive-exempt', command: 'background denial names the stdin reason', expected: 'mentions no stdin', actual: String(blocked ?? ''), detail: '' });
+}
+
+// The prompt rule is paid on every request, so its size is capped and checked.
+{
+    const mounted = [];
+    let captured = null;
+    let disposed = false;
+    const returnedDisposer = apply({
+        tools: { guard: (fn) => { mounted.push(fn); return () => {}; } },
+        logger: { warn: () => {} },
+        systemPrompt: {
+            section: (s) => { captured = s; return () => { disposed = true; }; },
+            getSectionOrder: () => 7,
+        },
+    });
+    const sizeOk = captured !== null && captured.text().length <= PROMPT_MAX_CHARS;
+    bump('prompt', sizeOk);
+    if (!sizeOk) failures.push({ category: 'prompt', command: 'section within PROMPT_MAX_CHARS', expected: `<= ${PROMPT_MAX_CHARS}`, actual: String(captured?.text?.().length ?? 'no section'), detail: '' });
+
+    const namesRule = captured !== null && /run_in_background/.test(captured.text());
+    bump('prompt', namesRule);
+    if (!namesRule) failures.push({ category: 'prompt', command: 'section names the alternative', expected: 'mentions run_in_background', actual: captured?.text?.() ?? '', detail: '' });
+
+    const disposedOk = disposed === false;
+    bump('prompt', disposedOk);
+    if (!disposedOk) failures.push({ category: 'prompt', command: 'section must not be disposed at mount', expected: 'still registered', actual: 'disposed', detail: '' });
+
+    // Cordis collects the value `apply` returns, so unloading calls it; the section
+    // must come down with the guard rather than outliving it.
+    const release = returnedDisposer;
+    let disposedOnUnload = false;
+    if (typeof release === 'function') {
+        release();
+        disposedOnUnload = disposed === true;
+    }
+    bump('prompt', disposedOnUnload);
+    if (!disposedOnUnload) failures.push({ category: 'prompt', command: 'unload disposes the section', expected: 'disposed', actual: 'still registered', detail: '' });
+
+    // A host without the seam still gets enforcement.
+    let guardWithout = null;
+    try {
+        apply({ tools: { guard: (fn) => { guardWithout = fn; return () => {}; } }, logger: { warn: () => {} } });
+        const denies = typeof guardWithout?.({ name: 'pwsh', arguments: { command: 'sleep 300' } }) === 'string';
+        bump('prompt', denies);
+        if (!denies) failures.push({ category: 'prompt', command: 'no systemPrompt still enforces', expected: 'DENY', actual: 'ALLOW', detail: '' });
+    } catch (error) {
+        bump('prompt', false);
+        failures.push({ category: 'prompt', command: 'no systemPrompt must not throw', expected: 'no throw', actual: String(error?.message ?? error), detail: '' });
+    }
+
+    // A seam that throws must not take the guard down with it.
+    let guardWhenBroken = null;
+    try {
+        apply({
+            tools: { guard: (fn) => { guardWhenBroken = fn; return () => {}; } },
+            logger: { warn: () => {} },
+            systemPrompt: { section: () => { throw new Error('seam broke'); }, getSectionOrder: () => 1 },
+        });
+        const denies = typeof guardWhenBroken?.({ name: 'pwsh', arguments: { command: 'sleep 300' } }) === 'string';
+        bump('prompt', denies);
+        if (!denies) failures.push({ category: 'prompt', command: 'throwing seam still enforces', expected: 'DENY', actual: 'ALLOW', detail: '' });
+    } catch (error) {
+        bump('prompt', false);
+        failures.push({ category: 'prompt', command: 'throwing seam must not throw', expected: 'no throw', actual: String(error?.message ?? error), detail: '' });
+    }
 }
 
 const guard = mountGuard();

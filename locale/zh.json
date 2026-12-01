@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "前台阻塞拦截",
-    "description": "拒绝会把整个回合卡住的调用——长时间的前台 sleep、follow 模式的日志读取、开发服务器、轮询循环和超长阻塞等待——并提示改用 run_in_background 配 job_output。"
+    "description": "拒绝会把整个回合卡住的调用——前台等待、轮询循环、超长阻塞等待和交互式命令——并提示改用 run_in_background 配 job_output。"
   }
 }

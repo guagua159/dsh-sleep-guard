@@ -1,7 +1,7 @@
 {
   "name": "dsh-sleep-guard",
-  "version": "1.6.2",
-  "description": "Refuses shell commands, foreground polling loops and blocking waits that would hold the whole turn, and says which direction to try next; use run_in_background + job_output instead.",
+  "version": "1.7.0",
+  "description": "Refuses calls that would hold the whole turn — foreground waits, polling loops, long blocking waits and interactive commands — and states the rule up front so it rarely has to.",
   "type": "module",
   "main": "index.js",
   "exports": {

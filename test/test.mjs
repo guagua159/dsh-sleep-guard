@@ -532,6 +532,92 @@ for (const [category, command, expected] of INTERACTIVE) {
     if (!explains) failures.push({ category: 'interactive-exempt', command: 'background denial names the stdin reason', expected: 'mentions no stdin', actual: String(blocked ?? ''), detail: '' });
 }
 
+// Polling: the same command repeated instead of waiting properly. The counter is
+// per mount, which is why each case mounts its own guard.
+{
+    const poll = (config, command, times, extra = {}) => {
+        const mounted = mountGuard(config);
+        const verdicts = [];
+        for (let i = 0; i < times; i += 1) {
+            const d = mounted({ name: 'pwsh', arguments: { command, ...extra } });
+            verdicts.push(typeof d === 'string');
+        }
+        return verdicts;
+    };
+
+    // Default limit is 8: eight allowed, the ninth refused.
+    const first = poll(undefined, 'docker ps', 9);
+    const defaultOk = first.slice(0, 8).every((d) => d === false) && first[8] === true;
+    bump('polling', defaultOk);
+    if (!defaultOk) failures.push({ category: 'polling', command: 'default allows 8 then refuses', expected: 'F,F,F,F,F,F,F,F,T', actual: first.map((d) => (d ? 'T' : 'F')).join(','), detail: '' });
+
+    // Each distinct command has its own count.
+    const mounted = mountGuard();
+    for (let i = 0; i < 8; i += 1) mounted({ name: 'pwsh', arguments: { command: 'docker ps' } });
+    const otherAllowed = mounted({ name: 'pwsh', arguments: { command: 'docker images' } }) === undefined;
+    const firstRefused = typeof mounted({ name: 'pwsh', arguments: { command: 'docker ps' } }) === 'string';
+    const separateOk = otherAllowed && firstRefused;
+    bump('polling', separateOk);
+    if (!separateOk) failures.push({ category: 'polling', command: 'counts are per command', expected: 'other allowed, original refused', actual: `${otherAllowed},${firstRefused}`, detail: '' });
+
+    // Spacing does not evade it: the key is normalised.
+    const spaced = poll(undefined, 'docker   ps', 9);
+    const spacingOk = spaced[8] === true;
+    bump('polling', spacingOk);
+    if (!spacingOk) failures.push({ category: 'polling', command: 'normalised key counts spacing variants', expected: 'refused at 9', actual: spaced.map((d) => (d ? 'T' : 'F')).join(','), detail: '' });
+
+    // A backgrounded call is not the shape this rule targets.
+    const bgRuns = poll(undefined, 'docker ps', 12, { run_in_background: true });
+    const bgOk = bgRuns.every((d) => d === false);
+    bump('polling', bgOk);
+    if (!bgOk) failures.push({ category: 'polling', command: 'backgrounded calls are not counted', expected: 'all allowed', actual: bgRuns.map((d) => (d ? 'T' : 'F')).join(','), detail: '' });
+
+    // A refused delay never ran, so it must not advance a poll count.
+    const mixed = mountGuard();
+    for (let i = 0; i < 12; i += 1) mixed({ name: 'pwsh', arguments: { command: 'sleep 300' } });
+    const afterDelays = [];
+    for (let i = 0; i < 9; i += 1) {
+        afterDelays.push(typeof mixed({ name: 'pwsh', arguments: { command: 'docker ps' } }) === 'string');
+    }
+    const notPolluted = afterDelays.slice(0, 8).every((d) => d === false) && afterDelays[8] === true;
+    bump('polling', notPolluted);
+    if (!notPolluted) failures.push({ category: 'polling', command: 'refused delays do not count as repeats', expected: 'F..F,T', actual: afterDelays.map((d) => (d ? 'T' : 'F')).join(','), detail: '' });
+
+    // Configuration: 0 disables, other numbers move the boundary, malformed falls back.
+    const disabled = poll({ pollRepeat: 0 }, 'docker ps', 15);
+    const disabledOk = disabled.every((d) => d === false);
+    bump('polling', disabledOk);
+    if (!disabledOk) failures.push({ category: 'polling', command: 'pollRepeat: 0 disables', expected: 'all allowed', actual: 'refused', detail: '' });
+
+    const tight = poll({ pollRepeat: 2 }, 'docker ps', 4);
+    const tightOk = tight[1] === false && tight[2] === true;
+    bump('polling', tightOk);
+    if (!tightOk) failures.push({ category: 'polling', command: 'pollRepeat: 2 allows two', expected: 'F,F,T,T', actual: tight.map((d) => (d ? 'T' : 'F')).join(','), detail: '' });
+
+    const fallback = poll({ pollRepeat: 'abc' }, 'docker ps', 9);
+    const fallbackOk = fallback[8] === true;
+    bump('polling', fallbackOk);
+    if (!fallbackOk) failures.push({ category: 'polling', command: 'malformed pollRepeat falls back to 8', expected: 'refused at 9', actual: fallback.map((d) => (d ? 'T' : 'F')).join(','), detail: '' });
+
+    // The refusal says what it is and names the alternative.
+    const explaining = mountGuard();
+    for (let i = 0; i < 8; i += 1) explaining({ name: 'pwsh', arguments: { command: 'docker ps' } });
+    const denial = explaining({ name: 'pwsh', arguments: { command: 'docker ps' } });
+    const explainsOk = typeof denial === 'string' && /polling/.test(denial) && /run_in_background/.test(denial);
+    bump('polling', explainsOk);
+    if (!explainsOk) failures.push({ category: 'polling', command: 'refusal names polling and the alternative', expected: 'both words', actual: String(denial ?? ''), detail: '' });
+
+    // The table is bounded: many distinct commands clear it rather than grow forever.
+    const bounded = mountGuard();
+    for (let i = 0; i < 400; i += 1) bounded({ name: 'pwsh', arguments: { command: `echo ${i}` } });
+    const stillWorks = (() => {
+        for (let i = 0; i < 8; i += 1) bounded({ name: 'pwsh', arguments: { command: 'docker ps' } });
+        return typeof bounded({ name: 'pwsh', arguments: { command: 'docker ps' } }) === 'string';
+    })();
+    bump('polling', stillWorks);
+    if (!stillWorks) failures.push({ category: 'polling', command: 'still refuses after the table was cleared', expected: 'refused', actual: 'allowed', detail: '' });
+}
+
 // The prompt rule is paid on every request, so its size is capped and checked.
 {
     const mounted = [];

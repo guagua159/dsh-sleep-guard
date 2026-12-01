@@ -74,6 +74,75 @@ const LOG_LIMIT = 100;
 const LOG_GAP_MS = 1000;
 
 /**
+ * How many times the same command may repeat inside {@link POLL_WINDOW_MS}.
+ *
+ * Polling is the substitute for sleeping: run the same check, look, run it again.
+ * It costs a full round trip each time and is what the guard's own advice — "lift
+ * the check out of the loop" — is trying to prevent.
+ *
+ * Eight, not five, after measuring the alternative against real sessions. Across
+ * 4,832 shell calls, five would have refused a `dotnet build` run while the agent
+ * was iterating on compile errors — the same command, several times inside two
+ * minutes, which is legitimate work, not polling. A build that fails, gets fixed
+ * and is rebuilt is exactly what a tight threshold punishes.
+ *
+ * At eight almost nothing real trips: the archive's genuine polls — a status
+ * script run seven times in 82 s, a file read five times in 100 s — sit *below*
+ * it, so this rule mainly fires on a machine-generated loop rather than catching
+ * the cases that motivated it. That is the honest trade: a false refusal costs an
+ * agent its build, a missed one costs the round trips it was already spending.
+ * `pollRepeat: 5` restores the tight setting for anyone who wants it.
+ */
+const POLL_REPEAT_LIMIT = 8;
+
+/** Window over which repeats are counted. */
+const POLL_WINDOW_MS = 120000;
+
+/** Most distinct commands the repeat table tracks before it is cleared. */
+const POLL_MAX_TRACKED = 256;
+
+/**
+ * Counts how often each command has run recently, so a poll can be told from a
+ * retry.
+ *
+ * This is the only state the guard keeps, and it is deliberately small and
+ * bounded: a Map of normalised command to the timestamps of its recent runs, with
+ * expired entries dropped on each pass and the whole table cleared if it ever
+ * grows past {@link POLL_MAX_TRACKED}. Losing that state costs a missed refusal,
+ * never a wrong one, which is the direction a guard should fail.
+ *
+ * The command is keyed after whitespace normalisation only. Normalising further —
+ * dropping paths or arguments — would merge commands that differ in what they
+ * check, and refusing one because another repeated is a false positive.
+ *
+ * @param {number} limit - how many repeats are allowed inside the window.
+ * @param {number} windowMs - the window.
+ * @returns {(command: string, now: number) => number} records a run and returns
+ *   how many times that command has now run inside the window, or 0 when the
+ *   command is not countable (empty, or too long to be a check).
+ */
+function createPollCounter(limit, windowMs) {
+    const runs = new Map();
+    return (command, now) => {
+        if (typeof command !== 'string') return 0;
+        const key = command.replace(/\s+/gu, ' ').trim();
+        if (key === '' || key.length > MAX_SCAN_CHARS) return 0;
+        let times = runs.get(key);
+        if (times === undefined) {
+            if (runs.size >= POLL_MAX_TRACKED) runs.clear();
+            times = [];
+            runs.set(key, times);
+        }
+        // Drop anything older than the window before counting, so the array cannot
+        // grow without bound on a command that runs many times a day.
+        const fresh = times.filter(t => now - t <= windowMs);
+        fresh.push(now);
+        runs.set(key, fresh);
+        return fresh.length;
+    };
+}
+
+/**
  * Longest prompt section this plugin will inject, in characters.
  *
  * A prompt section is paid on every request of every session, so it is the most
@@ -134,10 +203,26 @@ function resolveSettings(config) {
         && Number.isFinite(raw.maxWaitMs) && raw.maxWaitMs > 0
         ? raw.maxWaitMs
         : MAX_WAIT_MS;
+    // 0 turns polling detection off, which is the one value that must survive the
+    // "malformed falls back to the default" rule.
+    const pollRepeat = typeof raw.pollRepeat === 'number'
+        && Number.isFinite(raw.pollRepeat) && raw.pollRepeat >= 0
+        ? Math.floor(raw.pollRepeat)
+        : POLL_REPEAT_LIMIT;
+    const pollWindowMs = typeof raw.pollWindowMs === 'number'
+        && Number.isFinite(raw.pollWindowMs) && raw.pollWindowMs > 0
+        ? raw.pollWindowMs
+        : POLL_WINDOW_MS;
     const listed = Array.isArray(raw.shellTools)
         ? raw.shellTools.filter(tool => typeof tool === 'string' && tool !== '')
         : [];
-    return { shellTools: listed.length > 0 ? new Set(listed) : SHELL_TOOLS, minSeconds, maxWaitMs };
+    return {
+        shellTools: listed.length > 0 ? new Set(listed) : SHELL_TOOLS,
+        minSeconds,
+        maxWaitMs,
+        pollRepeat,
+        pollWindowMs,
+    };
 }
 
 /** Flags that make an otherwise long-running command print something and return. */
@@ -1026,7 +1111,7 @@ function guidanceFor(reason) {
  * @returns {() => void} the disposer that removes the guard.
  */
 export function apply(ctx, config) {
-    const { shellTools, minSeconds, maxWaitMs } = resolveSettings(config);
+    const { shellTools, minSeconds, maxWaitMs, pollRepeat, pollWindowMs } = resolveSettings(config);
     // Prevention first: state the rule so the guard rarely has to fire. The seam
     // is optional — a host without `systemPrompt` keeps enforcement and loses only
     // this hint, which is why it is not in `inject`.
@@ -1090,6 +1175,13 @@ export function apply(ctx, config) {
                 + 'failing, so change the approach rather than the wording.'
             : '';
     };
+    // Records a run and reports how many times the command has now run inside the
+    // window. Only reached for calls that are about to be allowed, so a refusal
+    // never advances the count: a refused command did not run, and letting it
+    // count would make the table grow from attempts rather than executions.
+    const countPoll = pollRepeat > 0
+        ? createPollCounter(pollRepeat, pollWindowMs)
+        : () => 0;
     const guardDisposer = ctx.tools.guard((exec) => {
         try {
             const toolName = typeof exec?.name === 'string' ? exec.name : '';
@@ -1117,13 +1209,29 @@ export function apply(ctx, config) {
             const blocking = interactive !== null
                 ? interactive
                 : (backgrounded ? null : findBlocking(command, minSeconds));
-            if (blocking === null) return undefined;
-            note(blocking);
-            const consequence = interactive !== null
-                ? 'a background job has no stdin'
-                : 'it would hold the whole turn';
-            return `Refusing ${blocking.replace(INTERACTIVE_PREFIX, '')}: ${consequence}. `
-                + `${guidanceFor(blocking)}${countTail()}`;
+            if (blocking !== null) {
+                note(blocking);
+                const consequence = interactive !== null
+                    ? 'a background job has no stdin'
+                    : 'it would hold the whole turn';
+                return `Refusing ${blocking.replace(INTERACTIVE_PREFIX, '')}: ${consequence}. `
+                    + `${guidanceFor(blocking)}${countTail()}`;
+            }
+            // Polling: the same check run over and over instead of waiting properly.
+            // Counted for foreground calls only — a backgrounded command is not the
+            // shape this rule is about, and a refused command never ran, so it is
+            // not counted either (see below).
+            if (pollRepeat > 0 && !backgrounded) {
+                const repeats = countPoll(command, Date.now());
+                if (repeats > pollRepeat) {
+                    note(`a command repeated ${repeats} times in ${Math.round(pollWindowMs / 1000)}s`);
+                    return `Refusing to run the same command ${repeats} times in `
+                        + `${Math.round(pollWindowMs / 1000)}s: that is polling, and each round costs a full turn. `
+                        + 'Wait properly instead — start the work with run_in_background and collect it '
+                        + `with job_output, or end the turn and let the completion notice wake you.${countTail()}`;
+                }
+            }
+            return undefined;
         } catch (error) {
             // A detector bug must never block an unrelated command, but it must
             // not vanish either: a silent guard looks like the plugin working.

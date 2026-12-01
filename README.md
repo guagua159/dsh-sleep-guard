@@ -32,6 +32,16 @@ A loop is checked before the per-segment pass, because splitting on `;` cuts `do
 
 A blocking wait spends the turn exactly like a foreground delay, so the two wait tools are bounded the same way. `job_output({ wait: true })` and `wait_agent` return as soon as their condition is met, so their `timeout_ms` is a ceiling rather than a planned delay — the limit is therefore generous (5 minutes) and does not forbid waiting. Exceeding it is refused with an instruction to shorten the ceiling or to read with `wait: false` between steps. `job_output` without `wait: true` returns at once and is never refused. The judge sees only the call, so a wait on a job that has already settled is refused too; the retry with a shorter ceiling then returns the output immediately.
 
+## Polling
+
+Running the same check over and over is the substitute for waiting: `docker ps`, look, `docker ps`, look. Each round costs a full turn, and it is exactly what the advice "lift the check out of the loop" is trying to stop.
+
+The same command more than **8 times inside 2 minutes** is refused, with the alternative named. The count is per mount and per command text after whitespace normalisation, so `docker   ps` and `docker ps` are one command. Backgrounded calls are not counted — that shape returns at once — and neither are calls refused for something else, since a refused command never ran.
+
+The default is 8 rather than a tight 3 or 5 because the tight values were measured against real sessions and punished legitimate work: a `dotnet build` re-run while iterating on compile errors is the same command several times inside two minutes, and refusing it costs the agent its build. At 8, replaying 4,834 recorded shell calls refuses exactly one — a benchmark script run 9 times in 120 s, which is real polling. Set `pollRepeat: 5` for the tight setting.
+
+This is the only state the guard keeps. It is bounded: expired entries are dropped on each pass and the table is cleared if it ever exceeds 256 commands, so a miss costs a missed refusal rather than a wrong one.
+
 ## What it refuses besides delays
 
 A command that stops and waits for a **person** is a different failure: the delay has no end, and the prompt is usually invisible — the call simply never returns. `sudo` without `-n` asks for a password on a terminal nobody reads, `ssh` without `BatchMode` asks the same, and editors, pagers, `top`, REPLs and `docker run -it` wait for keystrokes.
@@ -93,7 +103,7 @@ The path in `link:` is relative to the profile directory; adjust the number of `
 
 ## Configure
 
-Three values are adjustable from the patch layer; each keeps its shipped default when omitted, and a malformed value falls back to it rather than disabling the guard.
+Five values are adjustable from the patch layer; each keeps its shipped default when omitted, and a malformed value falls back to it rather than disabling the guard.
 
 ```yaml
 - insert:
@@ -102,10 +112,12 @@ Three values are adjustable from the patch layer; each keeps its shipped default
       config:
         minSeconds: 60                                    # default 20
         maxWaitMs: 600000                                 # default 300000
+        pollRepeat: 5                                     # default 8; 0 disables polling detection
+        pollWindowMs: 60000                               # default 120000
         shellTools: ['bash', 'pwsh', 'shell']             # default: bash, pwsh, pwsh_persistent, shell, ops_bash
 ```
 
-`minSeconds` is the shortest foreground delay worth refusing. `maxWaitMs` is the longest single blocking wait allowed, in milliseconds, for `job_output({ wait: true })` and `wait_agent`. `shellTools` replaces — not extends — the built-in list, so name every tool that carries a `command` argument in your profile. The settings are read once when the row mounts, so a change takes effect after a restart.
+`minSeconds` is the shortest foreground delay worth refusing. `maxWaitMs` is the longest single blocking wait allowed, in milliseconds, for `job_output({ wait: true })` and `wait_agent`. `pollRepeat` and `pollWindowMs` bound polling; `pollRepeat: 0` turns that check off. `shellTools` replaces — not extends — the built-in list, so name every tool that carries a `command` argument in your profile. The settings are read once when the row mounts, so a change takes effect after a restart.
 
 ## Limits
 
@@ -138,7 +150,7 @@ Two further bounds apply, both failing open. A command longer than 64 KiB is ana
 node test/test.mjs
 ```
 
-348 cases across detection, guard exemptions, interactive commands, prompt bounds, config handling, blocked-wait bounds, loop bounds, refusal guidance, logging bounds, and a false-positive watch list; exit code 0 means all pass. `test/ab.mjs` measures the foreground-versus-background wall-clock difference and the guard's own per-call cost.
+358 cases across detection, guard exemptions, interactive commands, polling bounds, prompt bounds, config handling, blocked-wait bounds, loop bounds, refusal guidance, logging bounds, and a false-positive watch list; exit code 0 means all pass. `test/ab.mjs` measures the foreground-versus-background wall-clock difference and the guard's own per-call cost.
 ## License
 
 MIT

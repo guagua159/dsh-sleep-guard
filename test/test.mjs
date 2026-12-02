@@ -654,6 +654,44 @@ for (const [category, command, expected] of INTERACTIVE) {
     bump('prompt', disposedOnUnload);
     if (!disposedOnUnload) failures.push({ category: 'prompt', command: 'unload disposes the section', expected: 'disposed', actual: 'still registered', detail: '' });
 
+    // The contract the real host keeps (`dsh-system-prompt`): `getSectionOrder`
+    // returns undefined for a name outside its table, and `section()` throws on
+    // a non-finite order. The stub above returns a number for every name, which
+    // hid a version that anchored on a key the host does not have: the section
+    // was never registered and the throw was swallowed. Each case below must
+    // register exactly one section with a finite order.
+    {
+        const cases = [
+            ['known key TOOL_JOBS', { TOOL_BASH: 1000, TOOL_PWSH: 1010, TOOL_JOBS: 1600, MCP_SERVERS: 3100 }, 1601],
+            ['unknown key falls back', { TOOL_BASH: 1000 }, 1601],
+            ['no getSectionOrder falls back', undefined, 1601],
+        ];
+        for (const [label, table, expectedOrder] of cases) {
+            const registered = [];
+            let guardHere = null;
+            try {
+                apply({
+                    tools: { guard: (fn) => { guardHere = fn; return () => {}; } },
+                    logger: { warn: () => {} },
+                    systemPrompt: {
+                        ...(table === undefined ? {} : { getSectionOrder: (name) => table[name] }),
+                        section: (s) => {
+                            if (!Number.isFinite(s.order)) throw new TypeError(`prompt section "${s.name}" order must be a finite number`);
+                            registered.push(s);
+                            return () => {};
+                        },
+                    },
+                });
+                const ok = registered.length === 1 && registered[0].order === expectedOrder && typeof guardHere === 'function';
+                bump('prompt', ok);
+                if (!ok) failures.push({ category: 'prompt', command: `section order: ${label}`, expected: `1 section @${expectedOrder}`, actual: `${registered.length} section(s) @${registered.map((s) => s.order).join(',')}`, detail: '' });
+            } catch (error) {
+                bump('prompt', false);
+                failures.push({ category: 'prompt', command: `section order: ${label}`, expected: 'no throw', actual: String(error?.message ?? error), detail: '' });
+            }
+        }
+    }
+
     // A host without the seam still gets enforcement.
     let guardWithout = null;
     try {

@@ -1095,6 +1095,31 @@ function guidanceFor(reason) {
 }
 
 /**
+ * Where the prompt section sits in the assembled system prompt.
+ *
+ * The host owns section placement through a fixed key table
+ * (`dsh-system-prompt` `SECTION_ORDERS`); `getSectionOrder` returns `undefined`
+ * for a name that is not in it. That matters because `section()` throws on a
+ * non-finite `order`, so omitting the field is not a harmless fallback: the
+ * first version anchored on `'TOOL'`, which is not a key, and the section was
+ * never registered on any host — silently, since the throw was caught.
+ *
+ * The section goes right after the tool sections, so the model reads the rule
+ * next to the tools it applies to. `TOOL_JOBS` is the last of those on every
+ * host version seen so far, and the literal is the fallback for a host that
+ * renames the key or lacks the method: a finite order always lands somewhere.
+ */
+const PROMPT_ORDER_KEY = 'TOOL_JOBS';
+const PROMPT_ORDER_FALLBACK = 1601;
+
+/** The order the prompt section registers under on this host. */
+function promptOrder(systemPrompt) {
+    if (typeof systemPrompt.getSectionOrder !== 'function') return PROMPT_ORDER_FALLBACK;
+    const base = systemPrompt.getSectionOrder(PROMPT_ORDER_KEY);
+    return Number.isFinite(base) ? base + 1 : PROMPT_ORDER_FALLBACK;
+}
+
+/**
  * Mount the guard row.
  *
  * The decision is synchronous and final: `ctx.tools.guard()` runs after the
@@ -1119,12 +1144,9 @@ export function apply(ctx, config) {
     try {
         const systemPrompt = ctx.systemPrompt;
         if (typeof systemPrompt?.section === 'function') {
-            const order = typeof systemPrompt.getSectionOrder === 'function'
-                ? systemPrompt.getSectionOrder('TOOL') + 1
-                : undefined;
             const disposer = systemPrompt.section({
                 name: 'dsh-sleep-guard:foreground-waits',
-                ...(order === undefined ? {} : { order }),
+                order: promptOrder(systemPrompt),
                 text: () => PROMPT_TEXT,
             });
             if (typeof disposer === 'function') sectionDisposers.push(disposer);

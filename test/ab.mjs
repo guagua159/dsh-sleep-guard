@@ -104,13 +104,6 @@ for (let i = 0; i < SAMPLE; i += 1) {
 const elapsed = performance.now() - started;
 console.log('');
 console.log(`guard cost: ${SAMPLE} calls in ${elapsed.toFixed(1)}ms = ${((elapsed / SAMPLE) * 1000).toFixed(2)}us per call (${hits} blocked)`);
-
-// --- extrapolation ---
-const HISTORICAL_DECLARED_SECONDS = 4763;
-const HISTORICAL_WALL_SECONDS = 5388;
 console.log('');
-console.log('extrapolation (measured ratio applied to the historical sample):');
-console.log(`  historical declared sleep : ${HISTORICAL_DECLARED_SECONDS}s`);
-console.log(`  historical measured wall  : ${HISTORICAL_WALL_SECONDS}s`);
-console.log(`  at ${ratio.toFixed(2)}x speedup, wall becomes ~${(HISTORICAL_WALL_SECONDS / ratio).toFixed(0)}s`);
-console.log(`  reclaimable (upper bound): ~${((HISTORICAL_WALL_SECONDS - HISTORICAL_WALL_SECONDS / ratio) / 60).toFixed(1)}min`);
+console.log('The ratio is what the guard buys: N foreground waits queue, the same N');
+console.log('background jobs overlap. Apply it to whatever wait total you are looking at.');

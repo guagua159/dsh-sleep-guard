@@ -228,69 +228,79 @@ function resolveSettings(config) {
 /** Flags that make an otherwise long-running command print something and return. */
 const SHORT_CIRCUIT = [/^--version$/u, /^--help$/u, /^-v$/u, /^-h$/u];
 
-/** Follow-mode flags shared by the log readers. */
-const FOLLOW = [/^-f$/u, /^--follow(=.*)?$/u];
+/** Follow-mode flags shared by the log readers (`-F` is tail's `--follow --retry`). */
+const FOLLOW = [/^-f$/u, /^-F$/u, /^--follow(=.*)?$/u];
+
+/**
+ * Blank out the lines between an opener and its terminator.
+ *
+ * Heredoc bodies and PowerShell here-string bodies are the same shape to this
+ * file: file contents or source text, not commands. Reading the body as a
+ * command line refuses an innocent script writer, and — worse — an embedded
+ * loop reads as a shell loop and the apostrophes inside it close `stripQuoted`
+ * at the wrong place, exposing the rest of the body to every later stage.
+ *
+ * The opener is found by `openOf`, which returns the terminator a line opens
+ * or `''` when it opens none. The terminator line is blanked too; what follows
+ * it is a command again.
+ *
+ * @param {string} command - the raw shell command.
+ * @param {(line: string) => string} openOf - finds the opener on one line.
+ * @returns {string} the command with the bodies blanked out.
+ */
+function dropBodies(command, openOf) {
+    const lines = command.split('\n');
+    if (lines.length === 1) return command;
+    const kept = [];
+    let terminator = '';
+    for (const line of lines) {
+        if (terminator !== '') {
+            if (line.trim() === terminator) terminator = '';
+            kept.push('');
+            continue;
+        }
+        kept.push(line);
+        const opened = openOf(line);
+        if (opened !== '') terminator = opened;
+    }
+    return kept.join('\n');
+}
+
+/**
+ * The terminator a line's PowerShell here-string opener names, or `''`.
+ *
+ * `$script = @' … '@` — and the `@" … "@` form — opens at the end of a line.
+ *
+ * @param {string} line
+ * @returns {string}
+ */
+function hereStringTerminator(line) {
+    const opened = /@(['"])\s*$/u.exec(line);
+    return opened === null ? '' : `${opened[1]}@`;
+}
 
 /**
  * Drop PowerShell here-string bodies.
- *
- * `$script = @' … '@` — and the `@" … "@` form — carries file contents or source
- * text, exactly like a heredoc. Without this pass the body is ordinary text to
- * every later stage: an embedded JavaScript loop reads as a shell loop, and the
- * apostrophes inside it close `stripQuoted` at the wrong place, exposing the
- * rest of the body.
  *
  * @param {string} command - the raw shell command.
  * @returns {string} the command with here-string bodies blanked out.
  */
 function dropHereStrings(command) {
     if (!command.includes("@'") && !command.includes('@"')) return command;
-    const lines = command.split('\n');
-    if (lines.length === 1) return command;
-    const kept = [];
-    let terminator = '';
-    for (const line of lines) {
-        if (terminator !== '') {
-            if (line.trim() === terminator) terminator = '';
-            kept.push('');
-            continue;
-        }
-        kept.push(line);
-        // PowerShell opens a here-string with `@'` or `@"` at the end of a line.
-        const opened = /@(['"])\s*$/u.exec(line);
-        if (opened !== null) terminator = `${opened[1]}@`;
-    }
-    return kept.join('\n');
+    return dropBodies(command, hereStringTerminator);
 }
 
 /**
  * Drop heredoc bodies.
  *
- * `cat > run.sh <<'EOF'` is followed by file contents, not by commands; reading
- * the body as a command line refuses an innocent script writer.
+ * `cat > run.sh <<'EOF'` is followed by file contents, not by commands.
  *
  * @param {string} command - the raw shell command.
  * @returns {string} the command with heredoc bodies blanked out.
  */
 function dropHeredocs(command) {
     if (!command.includes('<<')) return command;
-    const lines = command.split('\n');
-    if (lines.length === 1) return command;
-    const kept = [];
-    let terminator = '';
-    for (const line of lines) {
-        if (terminator !== '') {
-            if (line.trim() === terminator) terminator = '';
-            kept.push('');
-            continue;
-        }
-        kept.push(line);
-        // `<` right after `<<` is a here-string, which passes its text as one value.
-        if (line.includes('<<<')) continue;
-        const opened = heredocTerminator(line);
-        if (opened !== '') terminator = opened;
-    }
-    return kept.join('\n');
+    return dropBodies(command, (line) => line.includes('<<<') ? '' : heredocTerminator(line));
 }
 
 /**
@@ -717,11 +727,16 @@ const INTERACTIVE_TOOLS = new Map([
  */
 const INTERPRETERS = new Set(['node', 'python', 'python3', 'irb', 'psql', 'mysql', 'redis-cli', 'sqlite3', 'ghci']);
 
-/** Flags that put an interpreter in batch mode instead of a REPL. */
+/**
+ * Flags that put an interpreter in batch mode instead of a REPL.
+ *
+ * Help and version flags are not listed: `interactiveReason` checks
+ * {@link SHORT_CIRCUIT} on every interpreter before it looks at the first
+ * argument, so a `--version` here would be unreachable.
+ */
 const BATCH_FLAGS = new Set([
     '-c', '--command', '--eval', '-e', '-m', '--module', '-p', '--print',
     '-f', '--file', '--execute', '-q', '--quiet', '-batch', '--batch',
-    '-V', '--version', '-h', '--help', '--version',
 ]);
 
 /**
@@ -994,6 +1009,24 @@ function waitReason(toolName, args, maxWaitMs) {
 export const INTERACTIVE_PREFIX = 'interactive: ';
 
 /**
+ * The text every detector reads: the head of the command with here-string and
+ * heredoc bodies, quoted passages and descriptor redirections removed.
+ *
+ * Both finders run the same chain, and it is the most expensive part of a
+ * call, so it is done once and shared by the guard. An oversized command is
+ * cut at {@link MAX_SCAN_CHARS}: the tail is not analyzed, which fails open
+ * rather than guessing.
+ *
+ * @param {unknown} command - the raw `command` argument.
+ * @returns {string | null} the prepared text, or null when there is nothing to read.
+ */
+function prepare(command) {
+    if (typeof command !== 'string' || command === '') return null;
+    const scoped = command.length > MAX_SCAN_CHARS ? command.slice(0, MAX_SCAN_CHARS) : command;
+    return stripQuoted(dropRedirections(dropHeredocs(dropHereStrings(scoped))));
+}
+
+/**
  * Find the reason a command waits for a person, if any.
  *
  * Split from `findBlocking` because the two classes are exempted differently:
@@ -1008,9 +1041,12 @@ export const INTERACTIVE_PREFIX = 'interactive: ';
  * @returns {string | null} a prefixed reason, or null when nothing prompts.
  */
 export function findInteractive(command) {
-    if (typeof command !== 'string' || command === '') return null;
-    const scoped = command.length > MAX_SCAN_CHARS ? command.slice(0, MAX_SCAN_CHARS) : command;
-    const text = stripQuoted(dropRedirections(dropHeredocs(dropHereStrings(scoped))));
+    const text = prepare(command);
+    return text === null ? null : interactiveIn(text);
+}
+
+/** {@link findInteractive} on already-prepared text. */
+function interactiveIn(text) {
     for (const { text: body } of segments(text)) {
         const reason = interactiveReason(body);
         if (reason !== null) return `${INTERACTIVE_PREFIX}${reason}`;
@@ -1028,11 +1064,12 @@ export function findInteractive(command) {
  * @returns {string | null} a human-readable reason, or null when nothing blocks.
  */
 export function findBlocking(command, minSeconds = MIN_SECONDS, platform = process.platform) {
-    if (typeof command !== 'string' || command === '') return null;
-    // Scan the head of an oversized command instead of all of it: the tail is
-    // not analyzed, which fails open rather than guessing.
-    const scoped = command.length > MAX_SCAN_CHARS ? command.slice(0, MAX_SCAN_CHARS) : command;
-    const text = stripQuoted(dropRedirections(dropHeredocs(dropHereStrings(scoped))));
+    const text = prepare(command);
+    return text === null ? null : blockingIn(text, minSeconds, platform);
+}
+
+/** {@link findBlocking} on already-prepared text. */
+function blockingIn(text, minSeconds, platform = process.platform) {
 
     // PowerShell has its own delay cmdlet, which may sit inside a block.
     for (const match of text.matchAll(START_SLEEP)) {
@@ -1060,7 +1097,7 @@ export function findBlocking(command, minSeconds = MIN_SECONDS, platform = proce
         }
 
         // `tail -f` / `-F` / `--follow` never returns on its own.
-        if (word === 'tail' && hasArg(args, [/^-f$/u, /^-F$/u, /^--follow(=.*)?$/u])) {
+        if (word === 'tail' && hasArg(args, FOLLOW)) {
             return 'a following `tail` that never returns';
         }
 
@@ -1287,12 +1324,14 @@ export function apply(ctx, config) {
             // Two classes, exempted differently. A delay is excused by
             // `run_in_background`, because the job returns at once. A command that
             // waits for a person is not: a background job has no stdin, so it
-            // hangs, never settles, and never notifies.
-            const interactive = typeof command === 'string' ? findInteractive(command) : null;
+            // hangs, never settles, and never notifies. The text is prepared
+            // once and read by both finders.
+            const text = prepare(command);
+            const interactive = text === null ? null : interactiveIn(text);
             const backgrounded = args.run_in_background === true;
             const blocking = interactive !== null
                 ? interactive
-                : (backgrounded ? null : findBlocking(command, minSeconds));
+                : (backgrounded || text === null ? null : blockingIn(text, minSeconds));
             if (blocking !== null) {
                 note(blocking);
                 const consequence = interactive !== null

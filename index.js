@@ -830,8 +830,43 @@ function interactiveReason(segment) {
  */
 const LOOP_SLEEP = /\b(?:for|while|until)\b([\s\S]{0,300}?)\bdo\b([\s\S]{0,2000}?)\bdone\b/giu;
 
-/** A foreground `sleep N` inside a loop body: not backgrounded, not in a comment. */
-const LOOP_BODY_SLEEP = /(?:^|[;&|(\n]|\bdo\b|\bthen\b|\belse\b)\s*sleep\s+(\d+(?:\.\d+)?)([smhd]?)?\b(?!\s*&)/giu;
+/**
+ * A foreground `sleep N` inside a loop body: not in a comment.
+ *
+ * Whether the sleep is backgrounded is decided by the caller, not here: the
+ * same `sleep 30 &` is harmless in `sleep 30 & echo ok` and blocking in
+ * `while true; do sleep 30 & wait; done`, and only the body around it tells
+ * the two apart.
+ */
+const LOOP_BODY_SLEEP = /(?:^|[;&|(\n]|\bdo\b|\bthen\b|\belse\b)\s*sleep\s+(\d+(?:\.\d+)?)([smhd]?)?\b/giu;
+
+/** A loop header whose condition is a literal that never changes. */
+const UNBOUNDED_LOOP = /^\s*(?:true|:)\s*;?\s*$/iu;
+
+/**
+ * Drop whole-line comments.
+ *
+ * The per-segment pass never mistakes `# sleep 300` for a sleep — `#` is
+ * the command word there — but the loop match runs on the whole text and
+ * reads a commented-out loop as a real one. Only a `#` at the start of a
+ * line (after whitespace) is a comment; heredoc bodies are already gone by
+ * this point, so a `#` inside one was never a command anyway.
+ *
+ * @param {string} text - quote-stripped command text.
+ * @returns {string}
+ */
+function dropCommentLines(text) {
+    return text.replace(/^[ \t]*#[^\n]*/gmu, '');
+}
+
+/**
+ * `wait` in a loop body: the backgrounded sleeps are joined, so the pass blocks.
+ *
+ * No `g` flag: it is only ever used through `test()`, and a global regex keeps
+ * its `lastIndex` between calls, which made the second loop in a command miss
+ * its `wait`.
+ */
+const LOOP_BODY_WAIT = /(?:^|[;&|(\n]|\bdo\b|\bthen\b|\belse\b)\s*wait\b/iu;
 
 /** The iteration count a `for` header states, or 1 when it cannot be read. */
 function loopIterations(header) {
@@ -839,12 +874,33 @@ function loopIterations(header) {
     if (counted !== null) return Number(counted[1]);
     const list = /\bin\s+([\s\S]*)$/iu.exec(header);
     if (list === null) return 1;
-    const words = list[1].match(/"[^"]*"|'[^']*'|\S+/gu) ?? [];
+    // The text is already quote-stripped, so every quoted item is the one
+    // placeholder word `quoted` and a plain word count is exact.
+    const words = list[1].match(/\S+/gu) ?? [];
     return Math.max(1, words.length);
 }
 
-/** A `while`/`until` whose condition is a literal that never changes. */
-const UNBOUNDED_LOOP = /\bwhile\s+(?:true|:)\s*;?\s*$/iu;
+/**
+ * Sum of the literal sleeps in one passage, or null when it has none.
+ *
+ * A sleep the shell backgrounds (`sleep 30 &`) returns at once and is not
+ * counted — unless `waits` is set, because a `wait` in the same body joins it
+ * and the pass then blocks for the full sleep.
+ *
+ * @param {string} text - a loop body or header, quote-stripped.
+ * @param {boolean} [waits] - whether a backgrounded sleep is waited on.
+ * @returns {number | null}
+ */
+function sleepTotal(text, waits = false) {
+    let total = null;
+    for (const sleep of text.matchAll(LOOP_BODY_SLEEP)) {
+        const amount = toSeconds(`${sleep[1]}${sleep[2] ?? ''}`);
+        if (amount === null) continue;
+        if (!waits && /^\s*&/u.test(text.slice((sleep.index ?? 0) + sleep[0].length))) continue;
+        total = (total ?? 0) + amount;
+    }
+    return total;
+}
 
 /**
  * The reason a loop holds the turn for at least `minSeconds`, if any.
@@ -854,10 +910,17 @@ const UNBOUNDED_LOOP = /\bwhile\s+(?:true|:)\s*;?\s*$/iu;
  * threshold. So the per-pass sleep is multiplied by the iteration count before
  * the comparison.
  *
- * A loop with no sleep in its body is skipped: `for f in *.txt; do wc -l "$f";
+ * The sleep may sit in the condition rather than the body: `while sleep 60; do
+ * …; done` checks, then runs, then checks again, and the check itself is the
+ * delay. So the header is read when the body has no sleep of its own.
+ *
+ * A loop with no sleep anywhere is skipped: `for f in *.txt; do wc -l "$f";
  * done` finishes when the glob does, and `while read -r line; do …; done < f`
  * ends at EOF. `while true` has no exit path at all, so it is refused whatever
- * its body sleeps.
+ * its body does — a `while true; do echo x; done` never returns either.
+ *
+ * A backgrounded sleep inside a loop body normally costs nothing, but a `wait`
+ * in the same body joins it, and the pass then blocks for the full sleep.
  *
  * Only the sleep is counted. Everything else in the body is assumed to cost
  * nothing, which makes the figure a lower bound and keeps the estimate from
@@ -869,17 +932,16 @@ const UNBOUNDED_LOOP = /\bwhile\s+(?:true|:)\s*;?\s*$/iu;
  * @returns {string | null}
  */
 function loopReason(text, minSeconds) {
-    for (const match of text.matchAll(LOOP_SLEEP)) {
+    for (const match of dropCommentLines(text).matchAll(LOOP_SLEEP)) {
         const header = match[1] ?? '';
         const body = match[2] ?? '';
-        let perPass = null;
-        for (const sleep of body.matchAll(LOOP_BODY_SLEEP)) {
-            const amount = toSeconds(`${sleep[1]}${sleep[2] ?? ''}`);
-            if (amount === null) continue;
-            perPass = (perPass ?? 0) + amount;
-        }
+        const unbounded = UNBOUNDED_LOOP.test(header);
+        // `sleep 30 &` returns at once — unless the body waits for it.
+        const waits = LOOP_BODY_WAIT.test(body);
+        let perPass = sleepTotal(body, waits);
+        if (perPass === null) perPass = sleepTotal(header);
+        if (unbounded) return 'a `while true` loop that never returns';
         if (perPass === null) continue;
-        if (UNBOUNDED_LOOP.test(header)) return 'a `while true` loop that never returns';
         const iterations = loopIterations(header);
         const total = perPass * iterations;
         if (total < minSeconds) continue;

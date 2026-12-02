@@ -326,6 +326,38 @@ const DETECT = [
     // Below the threshold in total, and a body the guard cannot measure.
     ['loop', 'for i in $(seq 1 40); do sleep 0.2; done', 'ALLOW'],
     ['loop', 'for i in 1 2 3 4 5 6; do ./bench.exe --selftest; done', 'ALLOW'],
+    // The sleep may be the condition: the check itself is the delay, and the
+    // loop never ends because nothing changes between passes.
+    ['loop', 'while sleep 60; do echo tick; done', 'BLOCK'],
+    ['loop', 'until sleep 30; do x; done', 'BLOCK'],
+    // `while true` has no exit path, so it is refused whatever the body holds —
+    // a 5 s sleep per pass was allowed by a header regex anchored at the wrong
+    // end and matched nothing.
+    ['loop', 'while true; do sleep 5; done', 'BLOCK'],
+    ['loop', 'while :; do sleep 5; done', 'BLOCK'],
+    ['loop', 'while true; do echo x; done', 'BLOCK'],
+    ['loop', 'while :; do echo x; done', 'BLOCK'],
+    // A backgrounded sleep in the body returns at once, and is not the delay —
+    // unless a `wait` joins it, in which case the pass blocks for the full sleep.
+    // `while true` is refused whatever the body does, so the background case
+    // is a `for` loop.
+    ['loop', 'for i in $(seq 1 40); do sleep 30 & echo $i; done', 'ALLOW'],
+    ['loop', 'for i in $(seq 1 40); do sleep 30 & wait; done', 'BLOCK'],
+    ['loop', 'for i in $(seq 1 40); do sleep 5 & wait; done', 'BLOCK'],
+    // Two loops in one command: the second `wait` is seen too (a global regex
+    // reused through `test()` kept its lastIndex and missed it).
+    ['loop', 'for i in $(seq 1 40); do sleep 5 & echo $i; done; for j in $(seq 1 40); do sleep 5 & wait; done', 'BLOCK'],
+    ['loop', 'while true; do sleep 30 & done; wait', 'BLOCK'],
+    // The body ends at the first `done`: a nested loop's sleep is the outer
+    // loop's own when it follows the inner `done`.
+    ['loop', 'for i in $(seq 1 40); do for f in a b; do echo $f; done; sleep 30; done', 'BLOCK'],
+    ['loop', 'for i in $(seq 1 40); do if [ -f x ]; then break; fi; sleep 30; done', 'BLOCK'],
+    // A commented-out loop is not a loop. The whole-text match runs before
+    // segmentation, so without the comment pass a `# while true; …` line was
+    // refused as a real one.
+    ['loop', '# while true; do sleep 30; done\nls', 'ALLOW'],
+    ['loop', '# for i in $(seq 1 40); do sleep 30; done\nls', 'ALLOW'],
+    ['loop', '# polling loop below\nwhile true; do sleep 30; done', 'BLOCK'],
 
     // --- here-strings are source text, not commands ---
     ['heredoc', "$s = @'\nfor i in $(seq 1 40); do sleep 30; done\n'@\nWrite-Host $s", 'ALLOW'],

@@ -1,0 +1,267 @@
+/**
+ * Delays: `sleep`/`Start-Sleep`, a `ping` with no count, follow-mode readers,
+ * dev servers, and loops whose sleeps add up to a hold.
+ */
+
+import { PACKAGE_MANAGERS, hasArg } from '../parse.js';
+import { SHORT_CIRCUIT, FOLLOW } from './shared.js';
+import { dropCommentLines } from '../text.js';
+
+export {
+    toSeconds,
+    sleepSeconds,
+    pingBounded,
+    devServerReason,
+    START_SLEEP,
+    loopReason,
+};
+
+const UNIT_SECONDS = Object.freeze({ '': 1, s: 1, m: 60, h: 3600, d: 86400 });
+
+/** PowerShell accepts any unambiguous prefix of `-Seconds` / `-Milliseconds`. */
+const SECOND_FLAG = /^-(?:s|se|sec|seco|secon|second|seconds)(?:[:=](.*))?$/iu;
+
+const MILLI_FLAG = /^-(?:m|mi|mil|mill|milli|millis|millise|millisec|milliseco|millisecond|milliseconds)(?:[:=](.*))?$/iu;
+
+/**
+ * Parse a delay written the way `sleep` and `Start-Sleep` accept it.
+ *
+ * @param {string} text - a bare number, optionally with a POSIX unit suffix.
+ * @returns {number | null} seconds, or null when the text is not a literal delay.
+ */
+function toSeconds(text) {
+    const match = /^(\d+(?:\.\d+)?(?:e[+-]?\d+)?)([smhd]?)$/iu.exec(text ?? '');
+    if (match === null) return null;
+    const value = Number(match[1]);
+    const unit = UNIT_SECONDS[(match[2] ?? '').toLowerCase()];
+    if (!Number.isFinite(value) || unit === undefined) return null;
+    return value * unit;
+}
+
+/**
+ * The foreground delay a `sleep` / `Start-Sleep` invocation asks for.
+ *
+ * Handles the flag form (`-Seconds 60`, `-Milliseconds:30000`, the `-s` / `-m`
+ * prefixes PowerShell allows) and the positional form (`Start-Sleep 60`). A
+ * non-literal argument such as `$t` is not evaluated, which fails open.
+ *
+ * @param {string[]} args
+ * @returns {number | null} seconds, or null when no literal delay is present.
+ */
+function sleepSeconds(args) {
+    for (let i = 0; i < args.length; i += 1) {
+        const token = args[i];
+        for (const [pattern, scale] of [[SECOND_FLAG, 1], [MILLI_FLAG, 0.001]]) {
+            const match = pattern.exec(token);
+            if (match === null) continue;
+            const seconds = toSeconds(match[1] ?? args[i + 1]);
+            return seconds === null ? null : seconds * scale;
+        }
+        if (!token.startsWith('-')) return toSeconds(token);
+    }
+    return null;
+}
+
+/** `ping` flags that bound the run: a numeric count, joined or separate. */
+const PING_COUNT_FLAGS = new Set(['-c', '-n', '--count']);
+
+/**
+ * Whether a `ping` invocation carries a packet count.
+ *
+ * Windows spells the count `-n 4`; MSYS/Linux spells it `-c 4`. A bare `-n`
+ * with no number after it is the Linux "numeric output" flag, which does not
+ * bound the run, so the value has to be checked rather than the flag alone.
+ *
+ * @param {string[]} args
+ * @returns {boolean}
+ */
+function pingHasCount(args) {
+    for (let i = 0; i < args.length; i += 1) {
+        const arg = args[i];
+        if (PING_COUNT_FLAGS.has(arg) && /^\d+$/u.test(args[i + 1] ?? '')) return true;
+        if (/^-[cn]\d+$/u.test(arg)) return true;
+        if (arg.startsWith('--count=') && /^\d+$/u.test(arg.slice('--count='.length))) return true;
+    }
+    return false;
+}
+
+/**
+ * Whether a `ping` invocation is bounded without an explicit count.
+ *
+ * The two `ping` implementations disagree here, so the rule is per platform:
+ *
+ * - Windows `ping.exe` sends four echoes and returns on its own (measured
+ *   3035 ms for `ping 127.0.0.1`); only `-t` runs until interrupted. An
+ *   unreachable host costs about 15 s, still under the 20 s threshold.
+ * - MSYS/Linux `ping` runs until interrupted unless `-c` bounds it.
+ *
+ * `-h` / `--help` / `-V` / `--version` print usage and return in milliseconds on
+ * both, and were the one false refusal found in the real command corpus.
+ *
+ * @param {string[]} args
+ * @param {string} platform - `process.platform` of the running host.
+ * @returns {boolean} whether the invocation ends on its own.
+ */
+function pingBounded(args, platform) {
+    if (hasArg(args, [/^--?h(?:elp)?$/u, /^--version$/u, /^-V$/u, /^-\?$/u])) return true;
+    if (pingHasCount(args)) return true;
+    return platform === 'win32' && !args.includes('-t');
+}
+
+/** Script names that start a long-running dev server. */
+const DEV_SCRIPTS = new Set(['start', 'dev', 'serve', 'watch']);
+
+/** `vite` subcommands that build and exit. */
+const VITE_ONE_SHOT = new Set(['build', 'optimize']);
+
+/**
+ * Whether a command starts a dev server that never returns on its own.
+ *
+ * @param {string} word - lower-cased command word.
+ * @param {string[]} args
+ * @returns {string | null} a reason, or null when the command returns.
+ */
+function devServerReason(word, args) {
+    if (word === 'vite') {
+        if (hasArg(args, SHORT_CIRCUIT)) return null;
+        const sub = args.find(arg => !arg.startsWith('-')) ?? '';
+        return VITE_ONE_SHOT.has(sub) ? null : 'a dev server that never returns';
+    }
+    if (word === 'nodemon') {
+        return hasArg(args, SHORT_CIRCUIT) ? null : 'a dev server that never returns';
+    }
+    if (word === 'webpack') {
+        return args.includes('serve') ? 'a dev server that never returns' : null;
+    }
+    if (PACKAGE_MANAGERS.has(word)) {
+        const positional = args.filter(arg => !arg.startsWith('-'));
+        const first = positional[0] ?? '';
+        const script = first === 'run' || first === 'run-script' ? positional[1] ?? '' : first;
+        return DEV_SCRIPTS.has(script) ? 'a dev server that never returns' : null;
+    }
+    return null;
+}
+
+/** `Start-Sleep` anywhere in a command, including inside a PowerShell block. */
+const START_SLEEP = /(?:^|[;&|({\n]|\s)Start-Sleep(?=\s|$)([^\n;|&}]*)/giu;
+
+/**
+ * A `for`/`while`/`until` loop body that reaches a foreground `sleep N`.
+ *
+ * `segments()` runs first and splits `do sleep 30; done` at its separators, so
+ * the body is already in pieces by the time a per-segment check sees it. What
+ * those pieces still share is the loop that encloses them, which is why the loop
+ * is matched on the whole text before segmenting.
+ *
+ * The iteration count is only read when it is written literally: `$(seq 1 40)`
+ * or a plain word list. `while true` has no count, so one pass is assumed — the
+ * command is still refused, because a loop whose sleep is already over the
+ * threshold blocks at least that long per pass.
+ */
+const LOOP_SLEEP = /\b(?:for|while|until)\b([\s\S]{0,300}?)\bdo\b([\s\S]{0,2000}?)\bdone\b/giu;
+
+/**
+ * A foreground `sleep N` inside a loop body: not in a comment.
+ *
+ * Whether the sleep is backgrounded is decided by the caller, not here: the
+ * same `sleep 30 &` is harmless in `sleep 30 & echo ok` and blocking in
+ * `while true; do sleep 30 & wait; done`, and only the body around it tells
+ * the two apart.
+ */
+const LOOP_BODY_SLEEP = /(?:^|[;&|(\n]|\bdo\b|\bthen\b|\belse\b)\s*sleep\s+(\d+(?:\.\d+)?)([smhd]?)?\b/giu;
+
+/** A loop header whose condition is a literal that never changes. */
+const UNBOUNDED_LOOP = /^\s*(?:true|:)\s*;?\s*$/iu;
+
+/**
+ * `wait` in a loop body: the backgrounded sleeps are joined, so the pass blocks.
+ *
+ * No `g` flag: it is only ever used through `test()`, and a global regex keeps
+ * its `lastIndex` between calls, which made the second loop in a command miss
+ * its `wait`.
+ */
+const LOOP_BODY_WAIT = /(?:^|[;&|(\n]|\bdo\b|\bthen\b|\belse\b)\s*wait\b/iu;
+
+/** The iteration count a `for` header states, or 1 when it cannot be read. */
+function loopIterations(header) {
+    const counted = /\$\(\s*seq\s+1\s+(\d+)\s*\)/iu.exec(header);
+    if (counted !== null) return Number(counted[1]);
+    const list = /\bin\s+([\s\S]*)$/iu.exec(header);
+    if (list === null) return 1;
+    // The text is already quote-stripped, so every quoted item is the one
+    // placeholder word `quoted` and a plain word count is exact.
+    const words = list[1].match(/\S+/gu) ?? [];
+    return Math.max(1, words.length);
+}
+
+/**
+ * Sum of the literal sleeps in one passage, or null when it has none.
+ *
+ * A sleep the shell backgrounds (`sleep 30 &`) returns at once and is not
+ * counted — unless `waits` is set, because a `wait` in the same body joins it
+ * and the pass then blocks for the full sleep.
+ *
+ * @param {string} text - a loop body or header, quote-stripped.
+ * @param {boolean} [waits] - whether a backgrounded sleep is waited on.
+ * @returns {number | null}
+ */
+function sleepTotal(text, waits = false) {
+    let total = null;
+    for (const sleep of text.matchAll(LOOP_BODY_SLEEP)) {
+        const amount = toSeconds(`${sleep[1]}${sleep[2] ?? ''}`);
+        if (amount === null) continue;
+        if (!waits && /^\s*&/u.test(text.slice((sleep.index ?? 0) + sleep[0].length))) continue;
+        total = (total ?? 0) + amount;
+    }
+    return total;
+}
+
+/**
+ * The reason a loop holds the turn for at least `minSeconds`, if any.
+ *
+ * The hold is the whole loop, not one pass: `for i in $(seq 1 30); do sleep 10;
+ * done` is five minutes of a frozen turn even though no single sleep crosses the
+ * threshold. So the per-pass sleep is multiplied by the iteration count before
+ * the comparison.
+ *
+ * The sleep may sit in the condition rather than the body: `while sleep 60; do
+ * …; done` checks, then runs, then checks again, and the check itself is the
+ * delay. So the header is read when the body has no sleep of its own.
+ *
+ * A loop with no sleep anywhere is skipped: `for f in *.txt; do wc -l "$f";
+ * done` finishes when the glob does, and `while read -r line; do …; done < f`
+ * ends at EOF. `while true` has no exit path at all, so it is refused whatever
+ * its body does — a `while true; do echo x; done` never returns either.
+ *
+ * A backgrounded sleep inside a loop body normally costs nothing, but a `wait`
+ * in the same body joins it, and the pass then blocks for the full sleep.
+ *
+ * Only the sleep is counted. Everything else in the body is assumed to cost
+ * nothing, which makes the figure a lower bound and keeps the estimate from
+ * inventing time it cannot see. A nested loop is matched by the outer one and
+ * its body sleeps are summed, which errs toward refusing a genuinely long call.
+ *
+ * @param {string} text - quote-stripped, heredoc-free command text.
+ * @param {number} minSeconds - shortest foreground hold worth refusing.
+ * @returns {string | null}
+ */
+function loopReason(text, minSeconds) {
+    for (const match of dropCommentLines(text).matchAll(LOOP_SLEEP)) {
+        const header = match[1] ?? '';
+        const body = match[2] ?? '';
+        const unbounded = UNBOUNDED_LOOP.test(header);
+        // `sleep 30 &` returns at once — unless the body waits for it.
+        const waits = LOOP_BODY_WAIT.test(body);
+        let perPass = sleepTotal(body, waits);
+        if (perPass === null) perPass = sleepTotal(header);
+        if (unbounded) return 'a `while true` loop that never returns';
+        if (perPass === null) continue;
+        const iterations = loopIterations(header);
+        const total = perPass * iterations;
+        if (total < minSeconds) continue;
+        return iterations > 1
+            ? `a loop holding ${total}s in the foreground (${iterations} x ${perPass}s)`
+            : `a ${total}s foreground sleep in a loop`;
+    }
+    return null;
+}

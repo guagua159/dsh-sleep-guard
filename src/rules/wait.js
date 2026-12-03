@@ -3,6 +3,8 @@
  * the ceiling they request.
  */
 
+import { KINDS, verdict } from './shared.js';
+
 export {
     waitReason,
 };
@@ -38,7 +40,8 @@ const DEFAULT_WAIT_MS = 30000;
  * @param {string} toolName
  * @param {Record<string, unknown>} args
  * @param {number} maxWaitMs - longest blocking wait worth allowing.
- * @returns {string | null} a reason, or null when the wait is bounded.
+ * @returns {{ kind: string, reason: string } | null} a verdict, or null when the
+ *   wait is bounded.
  */
 function waitReason(toolName, args, maxWaitMs) {
     if (!WAIT_TOOLS.has(toolName)) return null;
@@ -48,5 +51,5 @@ function waitReason(toolName, args, maxWaitMs) {
         ? args.timeout_ms
         : DEFAULT_WAIT_MS;
     if (requested <= maxWaitMs) return null;
-    return `a ${Math.round(requested / 1000)}s blocking wait`;
+    return verdict(KINDS.WAIT, `a ${Math.round(requested / 1000)}s blocking wait`);
 }

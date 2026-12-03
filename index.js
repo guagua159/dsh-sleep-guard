@@ -25,7 +25,7 @@
 
 import { MAX_SCAN_CHARS, dropHereStrings, dropHeredocs, stripQuoted, dropRedirections, segments } from './src/text.js';
 import { commandOf, hasArg } from './src/parse.js';
-import { FOLLOW, SHORT_CIRCUIT } from './src/rules/shared.js';
+import { FOLLOW, SHORT_CIRCUIT, KINDS, verdict } from './src/rules/shared.js';
 import { sleepSeconds, pingBounded, devServerReason, START_SLEEP, loopReason } from './src/rules/delay.js';
 import { interactiveReason } from './src/rules/interactive.js';
 import { waitReason } from './src/rules/wait.js';
@@ -255,14 +255,15 @@ function prepare(command) {
  */
 export function findInteractive(command) {
     const text = prepare(command);
-    return text === null ? null : interactiveIn(text);
+    const found = text === null ? null : interactiveIn(text);
+    return found === null ? null : found.reason;
 }
 
-/** {@link findInteractive} on already-prepared text. */
+/** {@link findInteractive} on already-prepared text, as a verdict. */
 function interactiveIn(text) {
     for (const { text: body } of segments(text)) {
         const reason = interactiveReason(body);
-        if (reason !== null) return `${INTERACTIVE_PREFIX}${reason}`;
+        if (reason !== null) return verdict(KINDS.INTERACTIVE, `${INTERACTIVE_PREFIX}${reason}`);
     }
     return null;
 }
@@ -278,17 +279,18 @@ function interactiveIn(text) {
  */
 export function findBlocking(command, minSeconds = MIN_SECONDS, platform = process.platform) {
     const text = prepare(command);
-    return text === null ? null : blockingIn(text, minSeconds, platform);
+    const found = text === null ? null : blockingIn(text, minSeconds, platform);
+    return found === null ? null : found.reason;
 }
 
-/** {@link findBlocking} on already-prepared text. */
+/** {@link findBlocking} on already-prepared text, as a verdict. */
 function blockingIn(text, minSeconds, platform = process.platform) {
 
     // PowerShell has its own delay cmdlet, which may sit inside a block.
     for (const match of text.matchAll(START_SLEEP)) {
         const args = (match[1] ?? '').split(/\s+/u).filter(word => word !== '');
         const seconds = sleepSeconds(args);
-        if (seconds !== null && seconds >= minSeconds) return `a ${seconds}s foreground sleep`;
+        if (seconds !== null && seconds >= minSeconds) return verdict(KINDS.SLEEP, `a ${seconds}s foreground sleep`);
     }
 
     // A loop hides its delay from the per-segment check, so it is matched first.
@@ -305,25 +307,25 @@ function blockingIn(text, minSeconds, platform = process.platform) {
         // POSIX `sleep` and the PowerShell `Sleep` alias.
         if (word === 'sleep' || word === 'start-sleep') {
             const seconds = sleepSeconds(args);
-            if (seconds !== null && seconds >= minSeconds) return `a ${seconds}s foreground sleep`;
+            if (seconds !== null && seconds >= minSeconds) return verdict(KINDS.SLEEP, `a ${seconds}s foreground sleep`);
             continue;
         }
 
         // `tail -f` / `-F` / `--follow` never returns on its own.
         if (word === 'tail' && hasArg(args, FOLLOW)) {
-            return 'a following `tail` that never returns';
+            return verdict(KINDS.FOLLOW, 'a following `tail` that never returns');
         }
 
         // `watch` re-runs its command forever.
         if (word === 'watch') {
             if (hasArg(args, SHORT_CIRCUIT)) continue;
-            return 'a `watch` loop that never returns';
+            return verdict(KINDS.WATCH, 'a `watch` loop that never returns');
         }
 
         // `ping` without a bound runs until interrupted. What counts as a bound
         // differs per platform, so the rule lives in pingBounded().
         if ((word === 'ping' || word === 'ping6') && !pingBounded(args, platform)) {
-            return 'a `ping` without a count that never returns';
+            return verdict(KINDS.PING, 'a `ping` without a count that never returns');
         }
 
         // Follow-mode log readers. `-f` only means follow after a `logs` verb:
@@ -332,14 +334,14 @@ function blockingIn(text, minSeconds, platform = process.platform) {
         // of a fixed position keeps `docker compose -f box.yml logs -f` working,
         // because compose's own global options would shift the verb along.
         if (word === 'journalctl' && hasArg(args, FOLLOW)) {
-            return 'a follow-mode log reader that never returns';
+            return verdict(KINDS.FOLLOW, 'a follow-mode log reader that never returns');
         }
         // Only flags after the `logs` verb count: `docker compose -f box.yml logs`
         // names a compose file, and that `-f` is not a follow.
         const logsAt = args.indexOf('logs');
         if ((word === 'docker' || word === 'docker-compose' || word === 'kubectl')
             && logsAt >= 0 && hasArg(args.slice(logsAt + 1), FOLLOW)) {
-            return 'a follow-mode log reader that never returns';
+            return verdict(KINDS.FOLLOW, 'a follow-mode log reader that never returns');
         }
 
         // Dev servers are foreground processes by nature.
@@ -350,7 +352,7 @@ function blockingIn(text, minSeconds, platform = process.platform) {
 }
 
 /**
- * The direction to try next, keyed by the shape of what was refused.
+ * The direction to try next, keyed by the kind of what was refused.
  *
  * These are directions, not replacement commands. The guard sees one command and
  * no context: a `sleep 300` may be waiting for a process, for a service to come
@@ -360,50 +362,53 @@ function blockingIn(text, minSeconds, platform = process.platform) {
  * then fails. What is safe to say is which *kind* of change to consider — that
  * holds whatever the surrounding context turns out to be.
  *
- * The mapping reads the reason this file itself produced, so it stays in step with
- * the detector: a new reason that matches nothing falls back to the generic line.
+ * The key is the {@link KINDS} value the rule decided on, not a word from the
+ * sentence it produced: guidance used to read `reason.includes('watch')`, so
+ * rewording a refusal silently dropped it into the generic advice while the
+ * tests, asserting the final text, still passed. A new kind with no entry falls
+ * back to the generic line, which is the one place that is still a soft failure
+ * — and the record below is exhaustive, so a forgotten one is visible.
  *
- * @param {string} reason - the reason `findBlocking` or `waitReason` returned.
+ * @param {{ kind: string, reason: string }} found - the verdict that refused.
  * @returns {string} one sentence naming the next step.
  */
-function guidanceFor(reason) {
-    // An interactive command needs the flag that removes the prompt; sending it to
-    // the background would hang it instead of fixing it, so this comes first.
-    if (reason.startsWith(INTERACTIVE_PREFIX)) {
-        return 'Make it non-interactive — pass the flag that removes the prompt '
-            + '(`sudo -n`, `ssh -o BatchMode=yes`, `python -c`, `psql -c`, `docker run -d`) — '
-            + 'or drop it if it only prints and is not needed.';
+export function guidanceFor(found) {
+    switch (found.kind) {
+        // An interactive command needs the flag that removes the prompt; sending
+        // it to the background would hang it instead of fixing it, so this kind
+        // is answered first.
+        case KINDS.INTERACTIVE:
+            return 'Make it non-interactive — pass the flag that removes the prompt '
+                + '(`sudo -n`, `ssh -o BatchMode=yes`, `python -c`, `psql -c`, `docker run -d`) — '
+                + 'or drop it if it only prints and is not needed.';
+        // `watch` runs arbitrary commands, including ones that would themselves be
+        // a loop or a server; its own kind answers before any of those.
+        case KINDS.WATCH:
+            return 'Start it in a background job and collect it with job_output; a command that '
+                + 're-runs itself is meant to outlive the step that starts it.';
+        case KINDS.SERVER:
+            return 'Start it in a background job and collect it with job_output; a server is meant '
+                + 'to outlive the step that starts it.';
+        case KINDS.LOOP:
+            return 'Decide what the loop is really waiting for. If it polls a condition, lift the '
+                + 'check out of the loop and call it once per step instead; if the loop is genuine '
+                + 'work, run the whole loop in a background job and collect it later.';
+        case KINDS.SLEEP:
+            return 'Say what the delay is waiting for. If it is an external condition, replace the '
+                + 'fixed wait with one bounded check; if it only pads time, drop it; if the pause is '
+                + 'genuinely part of the work, run it in a background job.';
+        case KINDS.FOLLOW:
+            return 'Read the end of the log once instead of following it, or run the follower in a '
+                + 'background job and collect what it has written so far.';
+        case KINDS.PING:
+            return 'Bound the run with a packet count, or start it in a background job.';
+        case KINDS.WAIT:
+            return 'Pass a shorter timeout_ms, or read the job with job_output({ wait: false }) '
+                + 'between steps and decide again.';
+        default:
+            return 'Start it in a background job and collect it with job_output, or add a bound so it '
+                + 'returns on its own.';
     }
-    // `watch date` says "loop" too, so the watch case is checked before the loop
-    // case; the two need different advice, and the word overlap is unavoidable.
-    if (reason.includes('watch')) {
-        return 'Start it in a background job and collect it with job_output; a command that '
-            + 're-runs itself is meant to outlive the step that starts it.';
-    }
-    // Checked before the sleep branch: a loop's reason also mentions a sleep.
-    if (reason.includes('loop')) {
-        return 'Decide what the loop is really waiting for. If it polls a condition, lift the '
-            + 'check out of the loop and call it once per step instead; if the loop is genuine '
-            + 'work, run the whole loop in a background job and collect it later.';
-    }
-    if (reason.includes('foreground sleep')) {
-        return 'Say what the delay is waiting for. If it is an external condition, replace the '
-            + 'fixed wait with one bounded check; if it only pads time, drop it; if the pause is '
-            + 'genuinely part of the work, run it in a background job.';
-    }
-    if (reason.includes('follow') || reason.includes('tail')) {
-        return 'Read the end of the log once instead of following it, or run the follower in a '
-            + 'background job and collect what it has written so far.';
-    }
-    if (reason.includes('dev server')) {
-        return 'Start it in a background job and collect it with job_output; a server is meant '
-            + 'to outlive the step that starts it.';
-    }
-    if (reason.includes('ping')) {
-        return 'Bound the run with a packet count, or start it in a background job.';
-    }
-    return 'Start it in a background job and collect it with job_output, or add a bound so it '
-        + 'returns on its own.';
 }
 
 /**
@@ -526,8 +531,8 @@ export function apply(ctx, config) {
             // it carries a ceiling instead of a command, so it is judged first.
             const waiting = waitReason(toolName, args, maxWaitMs);
             if (waiting !== null) {
-                note(waiting);
-                return `Refusing ${waiting}: it would hold the whole turn. `
+                note(waiting.reason);
+                return `Refusing ${waiting.reason}: it would hold the whole turn. `
                     + `Pass a timeout_ms of ${maxWaitMs} or less, or read the job with `
                     + `job_output({ wait: false }) between steps and decide again.${countTail()}`;
             }
@@ -547,11 +552,11 @@ export function apply(ctx, config) {
                 ? interactive
                 : (backgrounded || text === null ? null : blockingIn(text, minSeconds));
             if (blocking !== null) {
-                note(blocking);
+                note(blocking.reason);
                 const consequence = interactive !== null
                     ? 'a background job has no stdin'
                     : 'it would hold the whole turn';
-                return `Refusing ${blocking.replace(INTERACTIVE_PREFIX, '')}: ${consequence}. `
+                return `Refusing ${blocking.reason.replace(INTERACTIVE_PREFIX, '')}: ${consequence}. `
                     + `${guidanceFor(blocking)}${countTail()}`;
             }
             // Polling: the same check run over and over instead of waiting properly.

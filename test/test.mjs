@@ -8,7 +8,8 @@
  * Exit code: 0 = all pass, 1 = at least one failure.
  */
 
-import { findBlocking, findInteractive, apply, name, PROMPT_MAX_CHARS } from '../index.js';
+import { findBlocking, findInteractive, apply, name, PROMPT_MAX_CHARS, guidanceFor } from '../index.js';
+import { KINDS } from '../src/rules/shared.js';
 
 /** Interactive cases: category, command line, expected verdict. */
 const INTERACTIVE = [
@@ -867,6 +868,46 @@ for (const [category, config, exec, expected] of CONFIG) {
     const waitOk = typeof waitDenial === 'string' && /timeout_ms of 300000 or less/.test(waitDenial);
     bump('guidance', waitOk);
     if (!waitOk) failures.push({ category: 'guidance', command: 'wait tool keeps its own advice', expected: 'ceiling advice', actual: String(waitDenial), detail: '' });
+
+    // Guidance is keyed on the verdict's kind, not on words in the sentence it
+    // produced. Every kind must reach a branch of its own — a kind falling
+    // through to the generic line is a missing entry, not a rewording.
+    // The detector is asked for its verdict directly, so this pins the mapping
+    // even if a sentence is later rewritten.
+    const KIND_GUIDANCE = [
+        ['sleep', 'a 300s foreground sleep', /Say what the delay is waiting for/],
+        ['loop', 'a loop holding 1200s in the foreground (40 x 30s)', /Decide what the loop is really waiting for/],
+        ['watch', 'a `watch` loop that never returns', /a command that re-runs itself/],
+        ['follow', 'a following `tail` that never returns', /Read the end of the log once/],
+        ['follow', 'a follow-mode log reader that never returns', /Read the end of the log once/],
+        ['server', 'a dev server that never returns', /a server is meant to outlive/],
+        ['ping', 'a `ping` without a count that never returns', /Bound the run with a packet count/],
+        ['wait', 'a 600s blocking wait', /Pass a shorter timeout_ms/],
+        ['interactive', 'interactive: `sudo` waits for a password', /Make it non-interactive/],
+    ];
+    for (const [kind, reason, pattern] of KIND_GUIDANCE) {
+        const denial = guidanceFor({ kind, reason });
+        const passed = typeof denial === 'string' && pattern.test(denial);
+        bump('guidance', passed);
+        if (!passed) {
+            failures.push({ category: 'guidance', command: `kind ${kind} keeps its own advice`, expected: String(pattern), actual: String(denial), detail: '' });
+        }
+    }
+
+    // The generic line is the only fallback, and it must name the background job:
+    // a refusal that explains nothing is worse than one that names a direction.
+    const generic = guidanceFor({ kind: 'a-kind-no-rule-produces', reason: 'something new' });
+    const genericOk = /run_in_background|background job/.test(generic);
+    bump('guidance', genericOk);
+    if (!genericOk) failures.push({ category: 'guidance', command: 'unknown kind falls back to generic advice', expected: 'names a background job', actual: generic, detail: '' });
+
+    // Every kind the rules define has an entry: the switch's default must be
+    // unreachable for them. This is the guard against a future rule that adds a
+    // kind and forgets the advice.
+    const unmapped = Object.values(KINDS).filter((kind) => guidanceFor({ kind, reason: 'x' }).includes('Start it in a background job and collect it with job_output, or add a bound'));
+    const exhaustive = unmapped.length === 0;
+    bump('guidance', exhaustive);
+    if (!exhaustive) failures.push({ category: 'guidance', command: 'every KINDS value has its own advice', expected: 'no kind on the generic line', actual: `unmapped: ${unmapped.join(', ')}`, detail: '' });
 }
 
 // Repeated refusals escalate once, at the third, and then stay put: an agent that

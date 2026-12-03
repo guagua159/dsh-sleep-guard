@@ -4,7 +4,7 @@
  */
 
 import { PACKAGE_MANAGERS, hasArg } from '../parse.js';
-import { SHORT_CIRCUIT, FOLLOW } from './shared.js';
+import { SHORT_CIRCUIT, FOLLOW, KINDS, verdict } from './shared.js';
 import { dropCommentLines } from '../text.js';
 
 export {
@@ -119,25 +119,27 @@ const VITE_ONE_SHOT = new Set(['build', 'optimize']);
  *
  * @param {string} word - lower-cased command word.
  * @param {string[]} args
- * @returns {string | null} a reason, or null when the command returns.
+ * @returns {{ kind: string, reason: string } | null} a verdict, or null when the
+ *   command returns.
  */
 function devServerReason(word, args) {
+    const server = verdict(KINDS.SERVER, 'a dev server that never returns');
     if (word === 'vite') {
         if (hasArg(args, SHORT_CIRCUIT)) return null;
         const sub = args.find(arg => !arg.startsWith('-')) ?? '';
-        return VITE_ONE_SHOT.has(sub) ? null : 'a dev server that never returns';
+        return VITE_ONE_SHOT.has(sub) ? null : server;
     }
     if (word === 'nodemon') {
-        return hasArg(args, SHORT_CIRCUIT) ? null : 'a dev server that never returns';
+        return hasArg(args, SHORT_CIRCUIT) ? null : server;
     }
     if (word === 'webpack') {
-        return args.includes('serve') ? 'a dev server that never returns' : null;
+        return args.includes('serve') ? server : null;
     }
     if (PACKAGE_MANAGERS.has(word)) {
         const positional = args.filter(arg => !arg.startsWith('-'));
         const first = positional[0] ?? '';
         const script = first === 'run' || first === 'run-script' ? positional[1] ?? '' : first;
-        return DEV_SCRIPTS.has(script) ? 'a dev server that never returns' : null;
+        return DEV_SCRIPTS.has(script) ? server : null;
     }
     return null;
 }
@@ -254,14 +256,14 @@ function loopReason(text, minSeconds) {
         const waits = LOOP_BODY_WAIT.test(body);
         let perPass = sleepTotal(body, waits);
         if (perPass === null) perPass = sleepTotal(header);
-        if (unbounded) return 'a `while true` loop that never returns';
+        if (unbounded) return verdict(KINDS.LOOP, 'a `while true` loop that never returns');
         if (perPass === null) continue;
         const iterations = loopIterations(header);
         const total = perPass * iterations;
         if (total < minSeconds) continue;
-        return iterations > 1
+        return verdict(KINDS.LOOP, iterations > 1
             ? `a loop holding ${total}s in the foreground (${iterations} x ${perPass}s)`
-            : `a ${total}s foreground sleep in a loop`;
+            : `a ${total}s foreground sleep in a loop`);
     }
     return null;
 }

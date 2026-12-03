@@ -56,6 +56,10 @@ These are refused **in the background as well**, unlike a delay. A background jo
 | `rm -i`, `cp -i`, `mv -i` | `rm file`, `rm -rf build` |
 | `docker run -it`, `docker exec -it` | `docker run -d`, `docker exec box ls` |
 
+`-o` on `ssh`/`scp`/`sftp` is not a blanket exemption: it only passes a setting through, so `ssh -o ConnectTimeout=5 host` still asks for a password and `-o StrictHostKeyChecking=no` still asks about the host key. Only `-o BatchMode=yes` (joined or separate) turns the prompt off; `-T` alone disables the pseudo-terminal.
+
+A wrapper that only passes the terminal through does not hide the prompt behind it. `nohup`, `time`, `nice`, `stdbuf`, `command` and `exec` are stepped over — each with the options it consumes — so `nohup sudo apt update` and `nice -n 10 sudo apt update` are refused. `sudo` and `env` stop the walk: `sudo` prompts itself, and `env` may carry flags of its own.
+
 An interpreter given a script argument runs a file and exits, so it is allowed; a database client given a name instead connects and waits, so `psql mydb` is refused while `psql -c "…" mydb` is not.
 
 ## The rule in the system prompt
@@ -66,7 +70,9 @@ The seam is optional: a host without `systemPrompt` keeps full enforcement and l
 
 ## What the refusal says
 
-Each refusal names a *direction* to try next, chosen by the shape of what was refused — a fixed delay, a polling loop, a follower, a server, a watch, or a wait ceiling. It deliberately does not name a replacement command. The guard sees one command and no context: a `sleep 300` may be waiting for a process, waiting for a service to come up, or may be padding that does not belong, and those three need different fixes. A concrete rewrite would be wrong in two of them, and a wrong instruction is worse than a general one because the agent follows it and then fails.
+Each refusal names a *direction* to try next, chosen by the *kind* the rule decided on — a fixed delay, a polling loop, a follower, a server, a watch, a ping, a wait ceiling, or an interactive command. The kind is recorded where the rule fires, not re-read from the sentence afterwards: guidance used to be selected with `reason.includes('watch')` and five similar substring tests, so rewording a refusal silently dropped it into the generic advice while the tests, asserting the same sentence's final text, kept passing. A kind with no branch falls back to the generic line, and a test fails if any kind is added without one.
+
+It deliberately does not name a replacement command. The guard sees one command and no context: a `sleep 300` may be waiting for a process, waiting for a service to come up, or may be padding that does not belong, and those three need different fixes. A concrete rewrite would be wrong in two of them, and a wrong instruction is worse than a general one because the agent follows it and then fails.
 
 The third refusal in a mount adds one sentence saying so, because by then the agent is usually rephrasing the same intent rather than changing the approach. The count only advances on refusals: allowed calls, `run_in_background` calls and the other bounded waits do not consume it.
 
@@ -150,7 +156,7 @@ Two further bounds apply, both failing open. A command longer than 64 KiB is ana
 node test/test.mjs
 ```
 
-377 cases across detection, guard exemptions, interactive commands, polling bounds, prompt bounds, config handling, blocked-wait bounds, loop bounds, refusal guidance, logging bounds, the prompt-section contract, and a false-positive watch list; exit code 0 means all pass. `test/ab.mjs` measures the foreground-versus-background wall-clock difference and the guard's own per-call cost.
+412 cases across detection, guard exemptions, interactive commands, polling bounds, prompt bounds, config handling, blocked-wait bounds, loop bounds, refusal guidance, logging bounds, the prompt-section contract, the kind-to-guidance contract, and a false-positive watch list; exit code 0 means all pass. `test/ab.mjs` measures the foreground-versus-background wall-clock difference and the guard's own per-call cost.
 ## License
 
 MIT

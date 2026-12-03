@@ -19,11 +19,12 @@ export {
 /**
  * Longest command line analyzed in full.
  *
- * Real shell calls sit around a few hundred characters; the longest one seen in
- * this profile was 2.5 KB. A command past this bound is almost certainly a
- * generated blob, and scanning it whole costs milliseconds per tool call for no
- * benefit. The head is analyzed and the tail is not, which fails open: a delay
- * past the cut is allowed rather than guessed at.
+ * Real shell calls sit around 250 characters at the median in the session
+ * corpus this was measured against; the longest hand-written one was about
+ * 2.5 KB. A command past this bound is almost certainly a generated blob, and
+ * scanning it whole costs milliseconds per tool call for no benefit. The head
+ * is analyzed and the tail is not, which fails open: a delay past the cut is
+ * allowed rather than guessed at.
  */
 const MAX_SCAN_CHARS = 65536;
 

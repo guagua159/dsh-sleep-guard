@@ -499,6 +499,11 @@ const CONFIG = [
     ['config', { shellTools: ['bash'] }, { name: 'bash', arguments: { command: 'sleep 240' } }, 'DENY'],
     ['config', { shellTools: ['bash'] }, { name: 'pwsh', arguments: { command: 'sleep 240' } }, 'ALLOW'],
     ['config', { shellTools: [] }, { name: 'pwsh', arguments: { command: 'sleep 240' } }, 'DENY'],
+    // A malformed list falls back to the shipped set rather than silencing the
+    // guard: the filter drops every entry, which leaves an empty set behind.
+    ['config', { shellTools: ['', null, 7, {}] }, { name: 'pwsh', arguments: { command: 'sleep 240' } }, 'DENY'],
+    ['config', { shellTools: 'bash' }, { name: 'pwsh', arguments: { command: 'sleep 240' } }, 'DENY'],
+    ['config', { shellTools: [null] }, { name: 'pwsh', arguments: { command: 'sleep 240' } }, 'DENY'],
     ['config', { shellTools: ['bash', 'custom_shell'] }, { name: 'custom_shell', arguments: { command: 'tail -f x' } }, 'DENY'],
     // `maxWaitMs` bounds a blocking wait; omit it and the shipped 5 minutes apply.
     ['config', { maxWaitMs: 600000 }, { name: 'job_output', arguments: { job_id: 'x', wait: true, timeout_ms: 540000 } }, 'ALLOW'],

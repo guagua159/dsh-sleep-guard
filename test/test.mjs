@@ -18,7 +18,33 @@ const INTERACTIVE = [
     ['sudo', 'sudo --version', 'ALLOW'],
     ['ssh', 'ssh host uptime', 'BLOCK'],
     ['ssh', 'ssh -o BatchMode=yes host uptime', 'ALLOW'],
+    ['ssh', 'ssh -oBatchMode=yes host uptime', 'ALLOW'],
     ['ssh', 'ssh -T git@github.com', 'ALLOW'],
+    // `-o` alone removes nothing: only `BatchMode=yes` turns the prompt off, so
+    // any other setting still waits for a password or a host-key answer.
+    ['ssh', 'ssh -o ConnectTimeout=5 host', 'BLOCK'],
+    ['ssh', 'ssh -o StrictHostKeyChecking=no host', 'BLOCK'],
+    ['ssh', 'ssh -oBatchMode=no host', 'BLOCK'],
+    ['ssh', 'scp file host:/tmp', 'BLOCK'],
+    ['ssh', 'scp -o BatchMode=yes a b', 'ALLOW'],
+    ['ssh', 'sftp host', 'BLOCK'],
+    ['ssh', 'sftp -o BatchMode=yes host', 'ALLOW'],
+    // A wrapper that only passes the terminal through does not hide the prompt:
+    // `nohup sudo …` still asks for a password.
+    ['sudo', 'nohup sudo apt update', 'BLOCK'],
+    ['sudo', 'time sudo apt update', 'BLOCK'],
+    ['sudo', 'nice -n 10 sudo apt update', 'BLOCK'],
+    ['sudo', 'command sudo apt update', 'BLOCK'],
+    ['sudo', 'exec sudo apt update', 'BLOCK'],
+    ['sudo', 'nohup sudo -n apt update', 'ALLOW'],
+    ['editor', 'nohup vim notes.txt', 'BLOCK'],
+    ['ssh', 'time ssh host uptime', 'BLOCK'],
+    // The wrappers themselves are not interactive when they run ordinary work.
+    ['other', 'nohup make', 'ALLOW'],
+    ['other', 'time ls', 'ALLOW'],
+    ['other', 'nice -n 10 make', 'ALLOW'],
+    ['other', 'stdbuf -oL node app.mjs', 'ALLOW'],
+    ['other', 'command -v sleep', 'ALLOW'],
     ['pager', 'less app.log', 'BLOCK'],
     ['pager', 'less -F app.log', 'ALLOW'],
     ['pager', 'man ls', 'BLOCK'],

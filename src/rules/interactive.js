@@ -11,6 +11,26 @@ export {
 };
 
 /**
+ * `-o BatchMode=yes`, the one `-o` value that actually removes the prompt.
+ *
+ * An earlier version treated any `-o` as safe, so `ssh -o ConnectTimeout=5 host`
+ * was allowed while it still asks for a password. The value is either joined
+ * (`-oBatchMode=yes`) or the next word, and `=yes` is the only setting that
+ * turns the prompt off.
+ *
+ * @param {string[]} args
+ * @returns {boolean}
+ */
+function hasBatchMode(args) {
+    for (let i = 0; i < args.length; i += 1) {
+        const arg = args[i];
+        if (/^-oBatchMode=yes$/iu.test(arg)) return true;
+        if (arg === '-o' && /^BatchMode=yes$/iu.test(args[i + 1] ?? '')) return true;
+    }
+    return false;
+}
+
+/**
  * Commands that stop and wait for a person instead of returning on their own.
  *
  * A different failure from a sleep: the delay has no end, and the prompt is
@@ -19,24 +39,36 @@ export {
  * `BatchMode` asks the same; `vim` and `less` wait for keystrokes.
  *
  * Recognised by the command word plus the flag that would make it
- * non-interactive. The `safe` list holds only flags that genuinely remove the
- * prompt; anything absent is refused rather than guessed at.
+ * non-interactive. `safe` is a predicate, not a list of patterns, because the
+ * flags are not independent: `-o ConnectTimeout=5` is not `-o BatchMode=yes`,
+ * and only the pair decides. Anything the predicate does not cover is refused
+ * rather than guessed at.
  */
 const INTERACTIVE_TOOLS = new Map([
-    ['sudo', { safe: [/^-n$/u, /^--non-interactive$/u], why: '`sudo` waits for a password' }],
-    ['ssh', { safe: [/^-o$/u, /^-T$/u], why: '`ssh` waits for a password or host-key answer' }],
-    ['scp', { safe: [/^-o$/u], why: '`scp` waits for a password or host-key answer' }],
-    ['sftp', { safe: [/^-o$/u], why: '`sftp` waits for a password' }],
-    ['less', { safe: [/^-[A-Za-z]*F[A-Za-z]*$/u, /^--quit-if-one-screen$/u], why: '`less` waits for keystrokes' }],
-    ['more', { safe: [], why: '`more` waits for keystrokes' }],
-    ['vi', { safe: [], why: '`vi` is a full-screen editor' }],
-    ['vim', { safe: [], why: '`vim` is a full-screen editor' }],
-    ['nvim', { safe: [], why: '`nvim` is a full-screen editor' }],
-    ['nano', { safe: [], why: '`nano` is a full-screen editor' }],
-    ['emacs', { safe: [/^--batch$/u], why: '`emacs` at a terminal waits for keystrokes' }],
-    ['top', { safe: [/^-b$/u, /^--batch-mode$/u], why: '`top` runs a full-screen display' }],
-    ['htop', { safe: [], why: '`htop` runs a full-screen display' }],
-    ['man', { safe: [], why: '`man` opens a pager' }],
+    ['sudo', {
+        safe: (args) => hasArg(args, [/^-n$/u, /^--non-interactive$/u]),
+        why: '`sudo` waits for a password',
+    }],
+    ['ssh', {
+        // `-T` disables the pseudo-terminal; `BatchMode` disables the prompt.
+        safe: (args) => hasBatchMode(args) || hasArg(args, [/^-T$/u]),
+        why: '`ssh` waits for a password or host-key answer',
+    }],
+    ['scp', { safe: hasBatchMode, why: '`scp` waits for a password or host-key answer' }],
+    ['sftp', { safe: hasBatchMode, why: '`sftp` waits for a password' }],
+    ['less', {
+        safe: (args) => hasArg(args, [/^-[A-Za-z]*F[A-Za-z]*$/u, /^--quit-if-one-screen$/u]),
+        why: '`less` waits for keystrokes',
+    }],
+    ['more', { safe: () => false, why: '`more` waits for keystrokes' }],
+    ['vi', { safe: () => false, why: '`vi` is a full-screen editor' }],
+    ['vim', { safe: () => false, why: '`vim` is a full-screen editor' }],
+    ['nvim', { safe: () => false, why: '`nvim` is a full-screen editor' }],
+    ['nano', { safe: () => false, why: '`nano` is a full-screen editor' }],
+    ['emacs', { safe: (args) => hasArg(args, [/^--batch$/u]), why: '`emacs` at a terminal waits for keystrokes' }],
+    ['top', { safe: (args) => hasArg(args, [/^-b$/u, /^--batch-mode$/u]), why: '`top` runs a full-screen display' }],
+    ['htop', { safe: () => false, why: '`htop` runs a full-screen display' }],
+    ['man', { safe: () => false, why: '`man` opens a pager' }],
 ]);
 
 /**
@@ -77,13 +109,35 @@ const CONFIRM_FLAGS = [/^-i$/u, /^--interactive$/u];
 const CONFIRM_TOOLS = new Set(['rm', 'cp', 'mv', 'ln']);
 
 /**
- * The first word of a segment, before any wrapper is skipped.
+ * Wrappers that run their command with the same terminal attached.
+ *
+ * `commandOf` steps over every wrapper to find a delay, but an interactive check
+ * must stop at the wrapper that *is* the thing prompting (`sudo`). These are the
+ * ones that only pass the terminal through: `nohup sudo apt update` still asks
+ * for a password, so the `sudo` behind them has to be reached. `sudo` and `env`
+ * are deliberately absent — `sudo` prompts itself, and `env` may carry flags of
+ * its own that the caller has to see.
+ */
+const TRANSPARENT_WRAPPERS = new Set(['nohup', 'time', 'nice', 'stdbuf', 'command', 'exec']);
+
+/** Options these transparent wrappers consume a separate value for. */
+const TRANSPARENT_VALUE_OPTIONS = new Map([
+    ['nice', new Set(['-n', '--adjustment'])],
+    ['time', new Set(['-f', '--format', '-o', '--output'])],
+    ['stdbuf', new Set(['-i', '--input', '-o', '--output', '-e', '--error'])],
+    ['exec', new Set(['-a'])],
+    ['command', new Set()],
+]);
+
+/**
+ * The first word of a segment, after transparent wrappers are skipped.
  *
  * `commandOf` steps over `sudo` to reach the command it runs, which is right for
  * a delay — `sudo sleep 300` blocks because of the sleep — but wrong for an
- * interactive check, where `sudo` itself is the thing that prompts. The
- * wrapper's own flags are still needed, so this returns the bare word and its
- * arguments without following it anywhere.
+ * interactive check, where `sudo` itself is the thing that prompts. So this
+ * stops at `sudo`, but still walks through the wrappers that only pass the
+ * terminal along: `nohup sudo apt update` prompts, and an earlier version read
+ * `nohup` as the command word and allowed it.
  *
  * @param {string} segment
  * @returns {{ word: string, args: string[] } | null}
@@ -91,7 +145,17 @@ const CONFIRM_TOOLS = new Set(['rm', 'cp', 'mv', 'ln']);
 function headOf(segment) {
     const words = stripAssignment(segment).split(/\s+/u).filter(word => word !== '');
     let i = 0;
-    while (i < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/u.test(words[i])) i += 1;
+    while (i < words.length) {
+        // `VAR=value` prefixes are not the command itself.
+        if (/^[A-Za-z_][A-Za-z0-9_]*=/u.test(words[i])) { i += 1; continue; }
+        const word = basename(words[i]);
+        if (!TRANSPARENT_WRAPPERS.has(word)) break;
+        const valueOptions = TRANSPARENT_VALUE_OPTIONS.get(word);
+        i += 1;
+        while (i < words.length && words[i].startsWith('-')) {
+            i += valueOptions !== undefined && valueOptions.has(words[i]) ? 2 : 1;
+        }
+    }
     if (i >= words.length) return null;
     return { word: basename(words[i]), args: words.slice(i + 1) };
 }
@@ -111,7 +175,7 @@ function interactiveReason(segment) {
     if (tool !== undefined) {
         // `--version` / `--help` print and return for every one of these.
         if (hasArg(args, SHORT_CIRCUIT)) return null;
-        if (tool.safe.some(pattern => hasArg(args, [pattern]))) return null;
+        if (tool.safe(args)) return null;
         return tool.why;
     }
 

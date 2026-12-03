@@ -38,6 +38,8 @@ const KINDS = Object.freeze({
     FOLLOW: 'follow',
     /** A dev server that never returns. */
     SERVER: 'server',
+    /** A process wait (`Start-Process -Wait`, `Wait-Process`, `.WaitForExit()`). */
+    PROCESS: 'process',
     /** `ping` with no packet count. */
     PING: 'ping',
     /** A blocking wait whose ceiling is too long. */

@@ -20,6 +20,7 @@ The agent cannot act while a foreground command is running. `sleep 300`, `tail -
 | `vite` | except `build` and `optimize`, which exit |
 | `nodemon`, `webpack serve` | always, except `--version` / `--help` |
 | `npm`/`pnpm`/`yarn`/`bun` `start`, `dev`, `serve`, `watch`, `run <one of those>` | always |
+| `Start-Process -Wait`, `Wait-Process`, `Wait-Job`, `$p.WaitForExit()` | with no `-Timeout` / timeout argument; a bounded form (`-Timeout 60`, `WaitForExit(30000)`) is allowed |
 | `job_output` | `wait: true` with `timeout_ms` above the wait bound (5 minutes by default) |
 | `wait_agent` | `timeout_ms` above the wait bound (5 minutes by default) |
 | a `for`/`while`/`until` loop | whose body or condition reaches a `sleep`, when the loop as a whole holds the turn for 20 seconds or more; a `while true`/`while :` is refused whatever its body does, and a backgrounded `sleep` joined by a `wait` counts as foreground |
@@ -156,7 +157,7 @@ Two further bounds apply, both failing open. A command longer than 64 KiB is ana
 node test/test.mjs
 ```
 
-412 cases across detection, guard exemptions, interactive commands, polling bounds, prompt bounds, config handling, blocked-wait bounds, loop bounds, refusal guidance, logging bounds, the prompt-section contract, the kind-to-guidance contract, and a false-positive watch list; exit code 0 means all pass. `test/ab.mjs` measures the foreground-versus-background wall-clock difference and the guard's own per-call cost.
+427 cases across detection, guard exemptions, interactive commands, polling bounds, prompt bounds, config handling, blocked-wait bounds, loop bounds, refusal guidance, logging bounds, the prompt-section contract, the kind-to-guidance contract, and a false-positive watch list; exit code 0 means all pass. `test/ab.mjs` measures the foreground-versus-background wall-clock difference and the guard's own per-call cost.
 ## License
 
 MIT

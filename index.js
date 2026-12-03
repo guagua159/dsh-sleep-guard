@@ -26,7 +26,7 @@
 import { MAX_SCAN_CHARS, dropHereStrings, dropHeredocs, stripQuoted, dropRedirections, segments } from './src/text.js';
 import { commandOf, hasArg } from './src/parse.js';
 import { FOLLOW, SHORT_CIRCUIT, KINDS, verdict } from './src/rules/shared.js';
-import { sleepSeconds, pingBounded, devServerReason, START_SLEEP, loopReason } from './src/rules/delay.js';
+import { sleepSeconds, pingBounded, unboundedProcessWait, WAIT_FOR_EXIT, devServerReason, START_SLEEP, loopReason } from './src/rules/delay.js';
 import { interactiveReason } from './src/rules/interactive.js';
 import { waitReason } from './src/rules/wait.js';
 
@@ -293,6 +293,10 @@ function blockingIn(text, minSeconds, platform = process.platform) {
         if (seconds !== null && seconds >= minSeconds) return verdict(KINDS.SLEEP, `a ${seconds}s foreground sleep`);
     }
 
+    // A method call, not a command word, so no segment sees it: `$p.WaitForExit()`
+    // waits as long as the process runs.
+    if (WAIT_FOR_EXIT.test(text)) return verdict(KINDS.PROCESS, 'a `WaitForExit()` call with no timeout that lasts as long as the process does');
+
     // A loop hides its delay from the per-segment check, so it is matched first.
     const loop = loopReason(text, minSeconds);
     if (loop !== null) return loop;
@@ -347,6 +351,12 @@ function blockingIn(text, minSeconds, platform = process.platform) {
         // Dev servers are foreground processes by nature.
         const server = devServerReason(word, args);
         if (server !== null) return server;
+
+        // A process wait with no ceiling holds the turn for as long as the
+        // process runs, which can be forever.
+        if (unboundedProcessWait(word, args)) {
+            return verdict(KINDS.PROCESS, 'a `Start-Process -Wait`/`Wait-Process` with no timeout that lasts as long as the process does');
+        }
     }
     return null;
 }
@@ -402,6 +412,10 @@ export function guidanceFor(found) {
                 + 'background job and collect what it has written so far.';
         case KINDS.PING:
             return 'Bound the run with a packet count, or start it in a background job.';
+        case KINDS.PROCESS:
+            return 'Start it in a background job and collect it with job_output, or give the wait a '
+                + 'timeout (-Timeout for the cmdlets, WaitForExit(30000) for the method) so it '
+                + 'returns on its own.';
         case KINDS.WAIT:
             return 'Pass a shorter timeout_ms, or read the job with job_output({ wait: false }) '
                 + 'between steps and decide again.';

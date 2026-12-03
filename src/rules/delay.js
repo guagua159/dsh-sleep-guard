@@ -11,6 +11,8 @@ export {
     toSeconds,
     sleepSeconds,
     pingBounded,
+    unboundedProcessWait,
+    WAIT_FOR_EXIT,
     devServerReason,
     START_SLEEP,
     loopReason,
@@ -107,6 +109,48 @@ function pingBounded(args, platform) {
     if (pingHasCount(args)) return true;
     return platform === 'win32' && !args.includes('-t');
 }
+
+/**
+ * Whether a process-waiting command holds the turn with no stated ceiling.
+ *
+ * `Start-Process -Wait`, `Wait-Process` and `Wait-Job` hold the turn exactly
+ * like a `sleep`, but with no duration in the text: a hung process waits
+ * forever. The family was invisible to an earlier version, which read
+ * `Start-Process` as an ordinary word — the reported shape was a build
+ * followed by a `-Wait` run whose output is collected at the end.
+ *
+ * A bounded form is allowed: `-Timeout 60` ends on its own, and so does
+ * `Start-Process` without `-Wait`. `$p.WaitForExit()` is judged separately by
+ * the caller, because it is a method call, not a command word.
+ *
+ * @param {string} word - lower-cased command word.
+ * @param {string[]} args - the arguments after the command word.
+ * @returns {boolean} whether the invocation waits without a ceiling.
+ */
+function unboundedProcessWait(word, args) {
+    const hasFlag = (name) => args.some((arg) => new RegExp(`^-${name}(?::\\S+)?$`, 'iu').test(arg));
+    const hasTimeout = () => {
+        for (let i = 0; i < args.length; i += 1) {
+            if (/^-Timeout(?::(\d+))?$/iu.test(args[i])) return true;
+            if (/^-Timeout$/iu.test(args[i]) && /^\d+(?:\.\d+)?$/u.test(args[i + 1] ?? '')) return true;
+        }
+        return false;
+    };
+
+    if (word === 'start-process') {
+        // `-NoNewWindow -Wait -PassThru` is the shape agents write to run a
+        // program and read its exit code; without `-Wait` it returns at once.
+        return hasFlag('Wait') && !hasTimeout();
+    }
+    if (word === 'wait-process' || word === 'wait-job') {
+        // `-Timeout` bounds the wait; without it the cmdlet waits forever.
+        return !hasTimeout();
+    }
+    return false;
+}
+
+/** An unbounded `.WaitForExit()` in a segment, as a regex over prepared text. */
+const WAIT_FOR_EXIT = /\.\s*WaitForExit\s*\(\s*\)/iu;
 
 /** Script names that start a long-running dev server. */
 const DEV_SCRIPTS = new Set(['start', 'dev', 'serve', 'watch']);

@@ -174,6 +174,27 @@ const DETECT = [
     ['watch', 'watch --version', 'ALLOW'],
     ['watch', 'watch -h', 'ALLOW'],
 
+    // --- process waits ---
+    // `Start-Process -Wait` holds the turn as long as the process runs, which
+    // for a hung process is forever. The family was invisible before: the
+    // reported shape was a build followed by a `-Wait` run, all on one line.
+    ['procwait', 'Start-Process x -Wait', 'BLOCK'],
+    ['procwait', 'Start-Process ".\\MemStress.exe" -ArgumentList @(\'--test\') -NoNewWindow -Wait -PassThru', 'BLOCK'],
+    ['procwait', 'Wait-Process -Id 1', 'BLOCK'],
+    ['procwait', 'Wait-Job $job', 'BLOCK'],
+    ['procwait', '$p.WaitForExit()', 'BLOCK'],
+    ['procwait', 'cd src; dotnet build x.csproj; $p = Start-Process app -Wait; Get-Content log', 'BLOCK'],
+    // Bounded forms end on their own.
+    ['procwait', 'Wait-Process -Id $p.Id -Timeout 60', 'ALLOW'],
+    ['procwait', 'Wait-Process -Timeout:30', 'ALLOW'],
+    ['procwait', '$proc.WaitForExit(30000)', 'ALLOW'],
+    ['procwait', 'Start-Process x -NoNewWindow -PassThru', 'ALLOW'],
+    // Comments, quoted text and word prefixes are not the cmdlet.
+    ['procwait', '# Wait-Process waits forever', 'ALLOW'],
+    ['procwait', 'echo "Start-Process -Wait"', 'ALLOW'],
+    ['procwait', 'git wait-fix', 'ALLOW'],
+    ['procwait', 'Get-Process | Select-Object -First 5', 'ALLOW'],
+
     // --- ping ---
     // A bare `ping` is bounded on Windows (four echoes, ~3 s) but not on
     // MSYS/Linux, so the platform is passed explicitly to keep CI deterministic
@@ -887,6 +908,7 @@ for (const [category, config, exec, expected] of CONFIG) {
         ['follow', 'a follow-mode log reader that never returns', /Read the end of the log once/],
         ['server', 'a dev server that never returns', /a server is meant to outlive/],
         ['ping', 'a `ping` without a count that never returns', /Bound the run with a packet count/],
+        ['process', 'a `Start-Process -Wait`/`Wait-Process` with no timeout that lasts as long as the process does', /give the wait a timeout/],
         ['wait', 'a 600s blocking wait', /Pass a shorter timeout_ms/],
         ['interactive', 'interactive: `sudo` waits for a password', /Make it non-interactive/],
     ];

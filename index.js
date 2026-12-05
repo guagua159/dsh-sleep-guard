@@ -23,8 +23,9 @@
 // parsing, and the three rule groups. This file owns the row: settings, the
 // prompt section, refusal wording and logging, and the guard that ties them.
 
-import { MAX_SCAN_CHARS, dropHereStrings, dropHeredocs, stripQuoted, dropRedirections, segments } from './src/text.js';
+import { MAX_SCAN_CHARS, dropHereStrings, dropHeredocs, stripQuoted, dropRedirections, dropComments, segments } from './src/text.js';
 import { commandOf, hasArg } from './src/parse.js';
+import { formatSeconds } from './src/format.js';
 import { FOLLOW, SHORT_CIRCUIT, KINDS, verdict } from './src/rules/shared.js';
 import { sleepSeconds, pingBounded, unboundedProcessWait, WAIT_FOR_EXIT, devServerReason, START_SLEEP, loopReason } from './src/rules/delay.js';
 import { interactiveReason } from './src/rules/interactive.js';
@@ -88,6 +89,14 @@ const POLL_WINDOW_MS = 120000;
 const POLL_MAX_TRACKED = 256;
 
 /**
+ * Longest normalised command the repeat table will key on, in characters.
+ *
+ * The table is bounded by entry count, so without this a caller could retain
+ * 256 keys of 64 KiB. A poll is a short check, so a longer key is not one.
+ */
+const POLL_MAX_KEY_CHARS = 4096;
+
+/**
  * Counts how often each command has run recently, so a poll can be told from a
  * retry.
  *
@@ -112,7 +121,11 @@ function createPollCounter(limit, windowMs) {
     return (command, now) => {
         if (typeof command !== 'string') return 0;
         const key = command.replace(/\s+/gu, ' ').trim();
-        if (key === '' || key.length > MAX_SCAN_CHARS) return 0;
+        // A check is a short command. Capping the key at POLL_MAX_KEY_CHARS keeps
+        // the table bounded by bytes rather than by entries alone: 256 keys of
+        // 64 KiB was about 23 MB of retained text, and a generated blob that
+        // long is not a poll worth counting.
+        if (key === '' || key.length > POLL_MAX_KEY_CHARS) return 0;
         let times = runs.get(key);
         if (times === undefined) {
             if (runs.size >= POLL_MAX_TRACKED) runs.clear();
@@ -127,6 +140,9 @@ function createPollCounter(limit, windowMs) {
         return fresh.length;
     };
 }
+
+/** A segment whose whole command is a bare `wait`, joining backgrounded work. */
+const BARE_WAIT = /^\s*wait\s*$/iu;
 
 /**
  * Longest prompt section this plugin will inject, in characters.
@@ -202,8 +218,16 @@ function resolveSettings(config) {
     const listed = Array.isArray(raw.shellTools)
         ? raw.shellTools.filter(tool => typeof tool === 'string' && tool !== '')
         : [];
+    // Tools whose `command` is a path to a script file, so the command text is
+    // not what runs. Empty by default: no shipped shell tool declares
+    // `script_path`, and the host accepts undeclared arguments, so trusting the
+    // property alone let any caller switch the guard off for one call.
+    const scriptListed = Array.isArray(raw.scriptPathTools)
+        ? raw.scriptPathTools.filter(tool => typeof tool === 'string' && tool !== '')
+        : [];
     return {
         shellTools: listed.length > 0 ? new Set(listed) : SHELL_TOOLS,
+        scriptPathTools: new Set(scriptListed),
         minSeconds,
         maxWaitMs,
         pollRepeat,
@@ -222,6 +246,19 @@ function resolveSettings(config) {
 export const INTERACTIVE_PREFIX = 'interactive: ';
 
 /**
+ * Remove {@link INTERACTIVE_PREFIX} from the front of a reason.
+ *
+ * Only the front: the prefix is a marker this plugin writes, so a reason that
+ * merely mentions the same text later must keep it.
+ *
+ * @param {string} reason
+ * @returns {string}
+ */
+function stripInteractivePrefix(reason) {
+    return reason.startsWith(INTERACTIVE_PREFIX) ? reason.slice(INTERACTIVE_PREFIX.length) : reason;
+}
+
+/**
  * The text every detector reads: the head of the command with here-string and
  * heredoc bodies, quoted passages and descriptor redirections removed.
  *
@@ -236,7 +273,10 @@ export const INTERACTIVE_PREFIX = 'interactive: ';
 function prepare(command) {
     if (typeof command !== 'string' || command === '') return null;
     const scoped = command.length > MAX_SCAN_CHARS ? command.slice(0, MAX_SCAN_CHARS) : command;
-    return stripQuoted(dropRedirections(dropHeredocs(dropHereStrings(scoped))));
+    // Comments go before every pass, not just the loop match: a commented-out
+    // `Start-Sleep 300` or `.WaitForExit()` used to be read as a real call and
+    // refuse an ordinary command.
+    return dropComments(stripQuoted(dropRedirections(dropHeredocs(dropHereStrings(scoped)))));
 }
 
 /**
@@ -290,7 +330,7 @@ function blockingIn(text, minSeconds, platform = process.platform) {
     for (const match of text.matchAll(START_SLEEP)) {
         const args = (match[1] ?? '').split(/\s+/u).filter(word => word !== '');
         const seconds = sleepSeconds(args);
-        if (seconds !== null && seconds >= minSeconds) return verdict(KINDS.SLEEP, `a ${seconds}s foreground sleep`);
+        if (seconds !== null && seconds >= minSeconds) return verdict(KINDS.SLEEP, `a ${formatSeconds(seconds)} foreground sleep`);
     }
 
     // A method call, not a command word, so no segment sees it: `$p.WaitForExit()`
@@ -301,9 +341,16 @@ function blockingIn(text, minSeconds, platform = process.platform) {
     const loop = loopReason(text, minSeconds);
     if (loop !== null) return loop;
 
-    for (const { text: body, background } of segments(text)) {
+    // `cmd &` returns immediately — unless a later `wait` joins it back into the
+    // foreground, which makes `sleep 300 & wait` block for the full 300 s. Only a
+    // bare `wait` *after* the `&` can join it, so `wait; sleep 300 &` is still
+    // allowed; inside a loop body the loop pass has already judged it.
+    const parts = segments(text);
+    const firstWait = parts.findIndex(part => !part.background && BARE_WAIT.test(part.text));
+    for (let index = 0; index < parts.length; index += 1) {
+        const { text: body, background } = parts[index];
         // `cmd &` returns immediately, so it never holds the turn.
-        if (background) continue;
+        if (background && !(firstWait >= 0 && firstWait > index)) continue;
         const parsed = commandOf(body);
         if (parsed === null) continue;
         const { word, args } = parsed;
@@ -311,7 +358,7 @@ function blockingIn(text, minSeconds, platform = process.platform) {
         // POSIX `sleep` and the PowerShell `Sleep` alias.
         if (word === 'sleep' || word === 'start-sleep') {
             const seconds = sleepSeconds(args);
-            if (seconds !== null && seconds >= minSeconds) return verdict(KINDS.SLEEP, `a ${seconds}s foreground sleep`);
+            if (seconds !== null && seconds >= minSeconds) return verdict(KINDS.SLEEP, `a ${formatSeconds(seconds)} foreground sleep`);
             continue;
         }
 
@@ -468,7 +515,7 @@ function promptOrder(systemPrompt) {
  * @returns {() => void} the disposer that removes the guard.
  */
 export function apply(ctx, config) {
-    const { shellTools, minSeconds, maxWaitMs, pollRepeat, pollWindowMs } = resolveSettings(config);
+    const { shellTools, scriptPathTools, minSeconds, maxWaitMs, pollRepeat, pollWindowMs } = resolveSettings(config);
     // Prevention first: state the rule so the guard rarely has to fire. The seam
     // is optional — a host without `systemPrompt` keeps enforcement and loses only
     // this hint, which is why it is not in `inject`.
@@ -521,11 +568,28 @@ export function apply(ctx, config) {
     // intent rather than changing the approach. Saying so is cheaper than another
     // round of "a different command that blocks the same way", and it needs no
     // judgement about the command itself.
-    let refused = 0;
-    const countTail = () => {
-        refused += 1;
-        return refused >= REPEAT_AT
-            ? ` This is refusal #${refused} in this session: rephrasing the same intent will keep `
+    //
+    // The count is per agent, not per mount: one mounted row serves every agent
+    // in the process, so a single counter charged another agent's refusals to
+    // this one and escalated its wording for work it never did. A caller with no
+    // agent scope shares one bucket.
+    const refusalCounts = new WeakMap();
+    const unscope = { refused: 0 };
+    const bucketOf = (exec) => {
+        const agent = exec?.agent;
+        if (agent === null || (typeof agent !== 'object' && typeof agent !== 'function')) return unscope;
+        let bucket = refusalCounts.get(agent);
+        if (bucket === undefined) {
+            bucket = { refused: 0 };
+            refusalCounts.set(agent, bucket);
+        }
+        return bucket;
+    };
+    const countTail = (exec) => {
+        const bucket = bucketOf(exec);
+        bucket.refused += 1;
+        return bucket.refused >= REPEAT_AT
+            ? ` This is refusal #${bucket.refused} in this session: rephrasing the same intent will keep `
                 + 'failing, so change the approach rather than the wording.'
             : '';
     };
@@ -533,9 +597,21 @@ export function apply(ctx, config) {
     // window. Only reached for calls that are about to be allowed, so a refusal
     // never advances the count: a refused command did not run, and letting it
     // count would make the table grow from attempts rather than executions.
-    const countPoll = pollRepeat > 0
-        ? createPollCounter(pollRepeat, pollWindowMs)
-        : () => 0;
+    // Per agent for the same reason as the refusal count: two agents iterating on
+    // the same build must not be charged each other's repeats.
+    const pollCounters = new WeakMap();
+    const unscopedPoll = pollRepeat > 0 ? createPollCounter(pollRepeat, pollWindowMs) : () => 0;
+    const countPoll = (exec, command, now) => {
+        if (pollRepeat <= 0) return 0;
+        const agent = exec?.agent;
+        if (agent === null || (typeof agent !== 'object' && typeof agent !== 'function')) return unscopedPoll(command, now);
+        let counter = pollCounters.get(agent);
+        if (counter === undefined) {
+            counter = createPollCounter(pollRepeat, pollWindowMs);
+            pollCounters.set(agent, counter);
+        }
+        return counter(command, now);
+    };
     const guardDisposer = ctx.tools.guard((exec) => {
         try {
             const toolName = typeof exec?.name === 'string' ? exec.name : '';
@@ -548,11 +624,15 @@ export function apply(ctx, config) {
                 note(waiting.reason);
                 return `Refusing ${waiting.reason}: it would hold the whole turn. `
                     + `Pass a timeout_ms of ${maxWaitMs} or less, or read the job with `
-                    + `job_output({ wait: false }) between steps and decide again.${countTail()}`;
+                    + `job_output({ wait: false }) between steps and decide again.${countTail(exec)}`;
             }
             if (!shellTools.has(toolName)) return undefined;
             // File contents are not part of this call; do not read or guess them.
-            if (typeof args.script_path === 'string' && args.script_path !== '') return undefined;
+            // Only a tool that declares `script_path` can be excused this way: the
+            // host accepts undeclared arguments, so trusting the property alone let
+            // any caller switch the guard off for one call by adding it.
+            if (scriptPathTools.has(toolName)
+                && typeof args.script_path === 'string' && args.script_path !== '') return undefined;
             const command = args.command;
             // Two classes, exempted differently. A delay is excused by
             // `run_in_background`, because the job returns at once. A command that
@@ -570,21 +650,21 @@ export function apply(ctx, config) {
                 const consequence = interactive !== null
                     ? 'a background job has no stdin'
                     : 'it would hold the whole turn';
-                return `Refusing ${blocking.reason.replace(INTERACTIVE_PREFIX, '')}: ${consequence}. `
-                    + `${guidanceFor(blocking)}${countTail()}`;
+                return `Refusing ${stripInteractivePrefix(blocking.reason)}: ${consequence}. `
+                    + `${guidanceFor(blocking)}${countTail(exec)}`;
             }
             // Polling: the same check run over and over instead of waiting properly.
             // Counted for foreground calls only — a backgrounded command is not the
             // shape this rule is about, and a refused command never ran, so it is
             // not counted either (see below).
             if (pollRepeat > 0 && !backgrounded) {
-                const repeats = countPoll(command, Date.now());
+                const repeats = countPoll(exec, command, Date.now());
                 if (repeats > pollRepeat) {
                     note(`a command repeated ${repeats} times in ${Math.round(pollWindowMs / 1000)}s`);
                     return `Refusing to run the same command ${repeats} times in `
                         + `${Math.round(pollWindowMs / 1000)}s: that is polling, and each round costs a full turn. `
                         + 'Wait properly instead — start the work with run_in_background and collect it '
-                        + `with job_output, or end the turn and let the completion notice wake you.${countTail()}`;
+                        + `with job_output, or end the turn and let the completion notice wake you.${countTail(exec)}`;
                 }
             }
             return undefined;

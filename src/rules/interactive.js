@@ -68,7 +68,12 @@ const INTERACTIVE_TOOLS = new Map([
     ['emacs', { safe: (args) => hasArg(args, [/^--batch$/u]), why: '`emacs` at a terminal waits for keystrokes' }],
     ['top', { safe: (args) => hasArg(args, [/^-b$/u, /^--batch-mode$/u]), why: '`top` runs a full-screen display' }],
     ['htop', { safe: () => false, why: '`htop` runs a full-screen display' }],
-    ['man', { safe: () => false, why: '`man` opens a pager' }],
+    ['man', {
+        // `-P cat` / `--pager=cat` sends the page to a program instead of a pager,
+        // so it returns. Only a program that is not itself a pager counts.
+        safe: (args) => manPagedToProgram(args),
+        why: '`man` opens a pager',
+    }],
 ]);
 
 /**
@@ -114,11 +119,17 @@ const CONFIRM_TOOLS = new Set(['rm', 'cp', 'mv', 'ln']);
  * `commandOf` steps over every wrapper to find a delay, but an interactive check
  * must stop at the wrapper that *is* the thing prompting (`sudo`). These are the
  * ones that only pass the terminal through: `nohup sudo apt update` still asks
- * for a password, so the `sudo` behind them has to be reached. `sudo` and `env`
- * are deliberately absent — `sudo` prompts itself, and `env` may carry flags of
- * its own that the caller has to see.
+ * for a password, so the `sudo` behind them has to be reached.
+ *
+ * `sudo` is absent because it prompts itself — but `sudo -n` declares that it
+ * will not, so the command behind it is the one that waits (`sudo -n vim x`).
+ * `env` is here for the same reason: it sets variables and passes the terminal
+ * along, and its own options are stepped over with their values.
  */
-const TRANSPARENT_WRAPPERS = new Set(['nohup', 'time', 'nice', 'stdbuf', 'command', 'exec']);
+const TRANSPARENT_WRAPPERS = new Set(['nohup', 'time', 'nice', 'stdbuf', 'command', 'exec', 'env']);
+
+/** Flags that make `sudo` declare that it will not prompt. */
+const SUDO_NON_INTERACTIVE = new Set(['-n', '--non-interactive']);
 
 /** Options these transparent wrappers consume a separate value for. */
 const TRANSPARENT_VALUE_OPTIONS = new Map([
@@ -127,6 +138,7 @@ const TRANSPARENT_VALUE_OPTIONS = new Map([
     ['stdbuf', new Set(['-i', '--input', '-o', '--output', '-e', '--error'])],
     ['exec', new Set(['-a'])],
     ['command', new Set()],
+    ['env', new Set(['-u', '--unset', '-C', '--chdir', '-S', '--split-string', '-P', '--path'])],
 ]);
 
 /**
@@ -135,9 +147,8 @@ const TRANSPARENT_VALUE_OPTIONS = new Map([
  * `commandOf` steps over `sudo` to reach the command it runs, which is right for
  * a delay — `sudo sleep 300` blocks because of the sleep — but wrong for an
  * interactive check, where `sudo` itself is the thing that prompts. So this
- * stops at `sudo`, but still walks through the wrappers that only pass the
- * terminal along: `nohup sudo apt update` prompts, and an earlier version read
- * `nohup` as the command word and allowed it.
+ * stops at a `sudo` that may prompt, and walks through one that said it will
+ * not, and through the wrappers that only pass the terminal along.
  *
  * @param {string} segment
  * @returns {{ word: string, args: string[] } | null}
@@ -149,6 +160,13 @@ function headOf(segment) {
         // `VAR=value` prefixes are not the command itself.
         if (/^[A-Za-z_][A-Za-z0-9_]*=/u.test(words[i])) { i += 1; continue; }
         const word = basename(words[i]);
+        if (word === 'sudo') {
+            // The wrapper that prompts is the answer, unless it said it will not.
+            if (!words.slice(i + 1).some(arg => SUDO_NON_INTERACTIVE.has(arg))) break;
+            i += 1;
+            while (i < words.length && words[i].startsWith('-')) i += 1;
+            continue;
+        }
         if (!TRANSPARENT_WRAPPERS.has(word)) break;
         const valueOptions = TRANSPARENT_VALUE_OPTIONS.get(word);
         i += 1;
@@ -158,6 +176,29 @@ function headOf(segment) {
     }
     if (i >= words.length) return null;
     return { word: basename(words[i]), args: words.slice(i + 1) };
+}
+
+/** Programs that print a page and exit, so `man -P <one>` does not wait. */
+const MAN_NON_PAGERS = new Set(['cat', 'bat', 'col', 'true', 'tee']);
+
+/**
+ * Whether `man` was told to send its page to a program that just prints.
+ *
+ * `-P cat` and `--pager=cat` are the standard non-interactive forms; naming a
+ * pager (`--pager=less`) still waits, so the value is checked and not the flag.
+ *
+ * @param {string[]} args
+ * @returns {boolean}
+ */
+function manPagedToProgram(args) {
+    for (let i = 0; i < args.length; i += 1) {
+        const arg = args[i];
+        const joined = /^--pager=(.*)$/iu.exec(arg);
+        const value = joined !== null ? joined[1] : (arg === '-P' ? args[i + 1] : undefined);
+        if (value === undefined) continue;
+        if (MAN_NON_PAGERS.has(basename(value.replace(/^['"]|['"]$/gu, '')))) return true;
+    }
+    return false;
 }
 
 /**

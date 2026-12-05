@@ -8,6 +8,7 @@
  * Exit code: 0 = all pass, 1 = at least one failure.
  */
 
+import { performance } from 'node:perf_hooks';
 import { findBlocking, findInteractive, apply, name, PROMPT_MAX_CHARS, guidanceFor } from '../index.js';
 import { KINDS } from '../src/rules/shared.js';
 
@@ -38,6 +39,33 @@ const INTERACTIVE = [
     ['sudo', 'command sudo apt update', 'BLOCK'],
     ['sudo', 'exec sudo apt update', 'BLOCK'],
     ['sudo', 'nohup sudo -n apt update', 'ALLOW'],
+    // `env` only passes the terminal along, and `sudo -n` declared it will not
+    // prompt — so the command behind them is the one that waits.
+    ['ssh', 'env ssh host uptime', 'BLOCK'],
+    ['ssh', 'env FOO=1 ssh host uptime', 'BLOCK'],
+    ['ssh', 'env -i ssh host uptime', 'BLOCK'],
+    ['ssh', 'env -u HOME ssh host uptime', 'BLOCK'],
+    ['ssh', 'nohup env ssh host uptime', 'BLOCK'],
+    ['ssh', 'time env ssh host uptime', 'BLOCK'],
+    ['ssh', 'nice -n 10 env ssh host', 'BLOCK'],
+    ['sudo', 'env sudo apt update', 'BLOCK'],
+    ['sudo', 'env -i sudo apt update', 'BLOCK'],
+    ['editor', 'env vim notes.txt', 'BLOCK'],
+    ['repl', 'env psql mydb', 'BLOCK'],
+    ['repl', 'env node', 'BLOCK'],
+    ['ssh', 'sudo -n ssh host uptime', 'BLOCK'],
+    ['editor', 'sudo -n vim notes.txt', 'BLOCK'],
+    ['repl', 'sudo -n psql mydb', 'BLOCK'],
+    ['container', 'sudo -n docker run -it ubuntu bash', 'BLOCK'],
+    ['pager', 'sudo -n less x', 'BLOCK'],
+    // `env` running ordinary work, and a `sudo -n` running ordinary work, are fine.
+    ['other', 'env make', 'ALLOW'],
+    ['other', 'env FOO=1 make', 'ALLOW'],
+    ['other', 'sudo -n apt-get update', 'ALLOW'],
+    ['other', 'sudo -n make', 'ALLOW'],
+    // `env -S` splits its own argument into a command, so the text after it is
+    // still read as a command word rather than skipped.
+    ['other', 'env -S "ls"', 'ALLOW'],
     ['editor', 'nohup vim notes.txt', 'BLOCK'],
     ['ssh', 'time ssh host uptime', 'BLOCK'],
     // The wrappers themselves are not interactive when they run ordinary work.
@@ -49,6 +77,10 @@ const INTERACTIVE = [
     ['pager', 'less app.log', 'BLOCK'],
     ['pager', 'less -F app.log', 'ALLOW'],
     ['pager', 'man ls', 'BLOCK'],
+    // `-P cat` sends the page to a program instead of a pager, so it returns.
+    ['pager', 'man -P cat ls', 'ALLOW'],
+    ['pager', 'man --pager=cat ls', 'ALLOW'],
+    ['pager', 'man --pager=less ls', 'BLOCK'],
     ['editor', 'vim notes.txt', 'BLOCK'],
     ['editor', 'vi notes.txt', 'BLOCK'],
     ['editor', 'nano notes.txt', 'BLOCK'],
@@ -406,6 +438,42 @@ const DETECT = [
     ['loop', '# while true; do sleep 30; done\nls', 'ALLOW'],
     ['loop', '# for i in $(seq 1 40); do sleep 30; done\nls', 'ALLOW'],
     ['loop', '# polling loop below\nwhile true; do sleep 30; done', 'BLOCK'],
+    // A trailing comment is not a command either, and the whole-text passes
+    // (`Start-Sleep`, `.WaitForExit()`, the loop match) used to read it as one.
+    ['loop', 'echo hi # while true; do sleep 1; done', 'ALLOW'],
+    ['loop', 'echo hi # for i in 1 2; do sleep 30; done', 'ALLOW'],
+    ['loop', 'Get-Date # Start-Sleep 300', 'ALLOW'],
+    ['loop', 'git status # Start-Sleep -Seconds 300', 'ALLOW'],
+    ['loop', 'Get-Process; # Start-Sleep 300', 'ALLOW'],
+    ['loop', 'echo hi # $p.WaitForExit()', 'ALLOW'],
+    ['loop', 'Write-Output hi\n# $p.WaitForExit()', 'ALLOW'],
+    ['loop', '<# Start-Sleep 300 #>', 'ALLOW'],
+    ['loop', 'Write-Output hi <# Start-Sleep 300 #> ; ls', 'ALLOW'],
+    // A `#` glued to a word is not a comment opener.
+    ['loop', 'echo a#b; sleep 300', 'BLOCK'],
+    // A `#` opens a comment to the end of its line, so a call written after one
+    // on the same line is commented out too.
+    ['loop', 'echo hi # note; sleep 300', 'ALLOW'],
+    ['loop', 'echo hi\nsleep 300', 'BLOCK'],
+
+    // --- a backgrounded command a later `wait` joins back into the foreground ---
+    ['loop', 'sleep 300 & wait', 'BLOCK'],
+    ['loop', 'npm start & wait', 'BLOCK'],
+    ['loop', 'tail -f x.log & wait', 'BLOCK'],
+    ['loop', 'sleep 300 & sleep 1 & wait', 'BLOCK'],
+    // Without the join, `&` really does return at once.
+    ['loop', 'sleep 300 &', 'ALLOW'],
+    ['loop', 'sleep 300 & echo ok', 'ALLOW'],
+    ['loop', 'sleep 300 & waitfor', 'ALLOW'],
+    // Only a `wait` after the `&` can join it.
+    ['loop', 'wait; sleep 300 &', 'ALLOW'],
+    ['loop', 'echo wait; sleep 300 &', 'ALLOW'],
+    ['loop', 'sleep 300 & echo wait', 'ALLOW'],
+
+    // --- loop windows: a long header or body used to hide the sleep entirely ---
+    ['loop', 'for i in ' + 'a'.repeat(400) + '; do sleep 60; done', 'BLOCK'],
+    ['loop', 'for i in 1 2; do echo ' + 'x'.repeat(3000) + '; sleep 60; done', 'BLOCK'],
+    ['loop', 'for i in 1 2; do sleep 60; echo $i', 'ALLOW'],
 
     // --- here-strings are source text, not commands ---
     ['heredoc', "$s = @'\nfor i in $(seq 1 40); do sleep 30; done\n'@\nWrite-Host $s", 'ALLOW'],
@@ -442,8 +510,12 @@ const HANDLER = [
     ['deny', { name: 'ops_bash', arguments: { command: 'sleep 240' } }, 'DENY'],
     ['exempt', { name: 'pwsh', arguments: { command: 'sleep 240', run_in_background: true } }, 'ALLOW'],
     ['exempt', { name: 'pwsh', arguments: { command: 'tail -f x', run_in_background: true } }, 'ALLOW'],
-    ['exempt', { name: 'pwsh', arguments: { command: 'sleep 240', script_path: 'a.sh' } }, 'ALLOW'],
+    // `script_path` excuses a call only for a tool configured as carrying one.
+    // The host accepts undeclared arguments, so trusting the property alone let
+    // any caller switch the guard off for a single call by adding it.
+    ['exempt', { name: 'pwsh', arguments: { command: 'sleep 240', script_path: 'a.sh' } }, 'DENY'],
     ['exempt', { name: 'pwsh', arguments: { command: 'sleep 240', script_path: '' } }, 'DENY'],
+    ['exempt', { name: 'pwsh', arguments: { command: 'sleep 240', script_path: ' ' } }, 'DENY'],
     ['exempt', { name: 'read', arguments: { path: 'x' } }, 'ALLOW'],
     ['exempt', { name: 'pwsh', arguments: {} }, 'ALLOW'],
     ['exempt', { name: 'pwsh', arguments: null }, 'ALLOW'],
@@ -1030,6 +1102,111 @@ for (const command of FALSE_POSITIVE) {
     const tailOk = findBlocking(filler + 'sleep 300') === null;
     bump('logging', tailOk);
     if (!tailOk) failures.push({ category: 'logging', command: 'blocking command past the scan bound', expected: 'ALLOW (fails open)', actual: 'BLOCK', detail: '' });
+}
+
+// The loop match rescans a body per loop head, so a text full of heads and one
+// trailing `done` used to take about 870 ms at 64 KiB — a synchronous stall in
+// `checkGuards()`. The pass is gated and bounded now; this pins the bound.
+{
+    const blob = 'for do '.repeat(9400).slice(0, 65536);
+    const started = performance.now();
+    findBlocking(blob);
+    const elapsed = performance.now() - started;
+    const bounded = elapsed < 200;
+    bump('performance', bounded);
+    if (!bounded) failures.push({ category: 'performance', command: "64 KiB of 'for do ' heads", expected: '< 200ms', actual: `${elapsed.toFixed(0)}ms`, detail: '' });
+
+    const realistic = 'for f in *.txt; do wc -l "$f"; done; '.repeat(50);
+    const startedReal = performance.now();
+    findBlocking(realistic);
+    const realElapsed = performance.now() - startedReal;
+    const cheap = realElapsed < 50;
+    bump('performance', cheap);
+    if (!cheap) failures.push({ category: 'performance', command: 'a realistic 2 KB loop script', expected: '< 50ms', actual: `${realElapsed.toFixed(0)}ms`, detail: '' });
+}
+
+// A delay is written in whole units when it is one, so `sleep 3600` reads as `1h`
+// rather than `3600s`, and a millisecond-derived figure is not printed to three
+// decimals.
+{
+    const CASES = [
+        ['sleep 3600', '1h'],
+        ['sleep 60', '1m'],
+        ['sleep 90', '90s'],
+        ['sleep 86400', '1d'],
+        ['sleep 20', '20s'],
+        ['Start-Sleep -Milliseconds 20001', '20s'],
+        ['Start-Sleep -Milliseconds 30500', '30.5s'],
+    ];
+    for (const [command, expected] of CASES) {
+        const reason = findBlocking(command);
+        const passed = typeof reason === 'string' && reason.includes(expected);
+        bump('sleep', passed);
+        if (!passed) failures.push({ category: 'sleep', command: `${command} reads as ${expected}`, expected, actual: String(reason ?? 'ALLOW'), detail: '' });
+    }
+}
+
+// The refusal count and the repeat table are per agent: one mounted row serves
+// every agent in the process, and a shared counter charged one agent's refusals
+// to another.
+{
+    const mounted = mountGuard();
+    const agentA = { id: 'a' };
+    const agentB = { id: 'b' };
+    const refusalFor = (agent, command) => mounted({ name: 'pwsh', agent, arguments: { command } });
+    // Two refusals for A and two for B: neither has reached the third yet.
+    refusalFor(agentA, 'sleep 300');
+    refusalFor(agentA, 'sleep 301');
+    refusalFor(agentB, 'sleep 300');
+    const notEscalated = !/refusal #/.test(String(refusalFor(agentB, 'sleep 301')));
+    bump('guidance', notEscalated);
+    if (!notEscalated) failures.push({ category: 'guidance', command: 'a refusal count is per agent', expected: 'no escalation for B', actual: 'escalated', detail: '' });
+
+    // A's third refusal does escalate, so the counter is not simply dead.
+    const escalated = /refusal #3/.test(String(refusalFor(agentA, 'sleep 302')));
+    bump('guidance', escalated);
+    if (!escalated) failures.push({ category: 'guidance', command: "A's own third refusal escalates", expected: 'refusal #3', actual: 'no escalation', detail: '' });
+
+    // Repeats are per agent too: A may exceed the limit while B, which has only
+    // run the same command as often as the limit allows, stays clear.
+    const poller = mountGuard({ pollRepeat: 3, pollWindowMs: 60000 });
+    const run = (agent) => poller({ name: 'pwsh', agent, arguments: { command: 'npm run build' } });
+    run(agentA); run(agentA); run(agentA);
+    const bClear = run(agentB) === undefined && run(agentB) === undefined && run(agentB) === undefined;
+    bump('polling', bClear);
+    if (!bClear) failures.push({ category: 'polling', command: 'B is not charged A\'s repeats', expected: 'allowed at 3', actual: 'refused', detail: '' });
+
+    const aRefused = run(agentA) !== undefined;
+    bump('polling', aRefused);
+    if (!aRefused) failures.push({ category: 'polling', command: 'A is refused on its own fifth run', expected: 'refused', actual: 'allowed', detail: '' });
+}
+
+// A command too long to be a check is not counted as a repeat at all, so the
+// repeat table stays bounded by bytes as well as by entries.
+{
+    const poller = mountGuard({ pollRepeat: 1, pollWindowMs: 60000 });
+    const huge = 'echo ' + 'x'.repeat(5000);
+    let allowed = true;
+    for (let i = 0; i < 5; i += 1) {
+        if (poller({ name: 'pwsh', arguments: { command: huge } }) !== undefined) allowed = false;
+    }
+    bump('polling', allowed);
+    if (!allowed) failures.push({ category: 'polling', command: 'an over-long command is not a poll', expected: 'all allowed', actual: 'refused', detail: '' });
+}
+
+// `-Wait:$false` does not wait, and `-Wait:$true` does.
+{
+    const notWaiting = findBlocking('Start-Process -Wait:$false x') === null;
+    bump('procwait', notWaiting);
+    if (!notWaiting) failures.push({ category: 'procwait', command: 'Start-Process -Wait:$false x', expected: 'ALLOW', actual: 'BLOCK', detail: '' });
+
+    const waiting = findBlocking('Start-Process -Wait:$true x') !== null;
+    bump('procwait', waiting);
+    if (!waiting) failures.push({ category: 'procwait', command: 'Start-Process -Wait:$true x', expected: 'BLOCK', actual: 'ALLOW', detail: '' });
+
+    const bounded = findBlocking('Start-Process -Wait -Timeout 5 x') === null;
+    bump('procwait', bounded);
+    if (!bounded) failures.push({ category: 'procwait', command: 'Start-Process -Wait -Timeout 5 x', expected: 'ALLOW', actual: 'BLOCK', detail: '' });
 }
 
 const rows = [...stats.entries()].sort((a, b) => a[0].localeCompare(b[0]));

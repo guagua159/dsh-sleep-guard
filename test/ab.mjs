@@ -5,7 +5,7 @@
  * keeps the measurement runnable and does not change the ratio being measured:
  * the question is whether N waits overlap or queue up.
  *
- * Also measures the guard's own per-call cost.
+ * Also measures the detector's own per-call cost, and its worst case.
  */
 
 import { spawn } from 'node:child_process';
@@ -84,7 +84,7 @@ console.log(`serial   median ${serialMedian.toFixed(0)}ms`);
 console.log(`parallel median ${parallelMedian.toFixed(0)}ms`);
 console.log(`speedup  ${ratio.toFixed(2)}x  (${PARALLEL} waits of ${SLEEP_MS}ms)`);
 
-// --- guard's own cost ---
+// --- detector's own cost ---
 const SAMPLE = 20000;
 const commands = [
     'ls -la',
@@ -103,7 +103,16 @@ for (let i = 0; i < SAMPLE; i += 1) {
 }
 const elapsed = performance.now() - started;
 console.log('');
-console.log(`guard cost: ${SAMPLE} calls in ${elapsed.toFixed(1)}ms = ${((elapsed / SAMPLE) * 1000).toFixed(2)}us per call (${hits} blocked)`);
+console.log(`detector cost: ${SAMPLE} calls in ${elapsed.toFixed(1)}ms = ${((elapsed / SAMPLE) * 1000).toFixed(2)}us per call (${hits} blocked)`);
+
+// The loop pass rescans a body per loop head, so a generated blob of unbalanced
+// heads is the worst shape for it. Measured through findBlocking() because that
+// is the detector the guard calls; the guard adds one prepared-text pass on top.
+const WORST = 'for do '.repeat(9400).slice(0, 65536);
+const worstStarted = performance.now();
+findBlocking(WORST);
+const worstElapsed = performance.now() - worstStarted;
+console.log(`worst case: 64 KiB of unbalanced loop heads in ${worstElapsed.toFixed(1)}ms`);
 console.log('');
 console.log('The ratio is what the guard buys: N foreground waits queue, the same N');
 console.log('background jobs overlap. Apply it to whatever wait total you are looking at.');

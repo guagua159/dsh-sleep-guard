@@ -1,19 +1,20 @@
 /**
  * Text every detector reads: here-string and heredoc bodies blanked, quoted
- * passages reduced to a placeholder word, redirections dropped, the line cut
- * into simple-command segments.
+ * passages reduced to a placeholder word, redirections and comments dropped, the
+ * line cut into simple-command segments.
+ *
+ * Only what a caller outside this file needs is exported: the two helpers used
+ * by `dropHereStrings`/`dropHeredocs` stay private to it.
  */
 
 export {
     MAX_SCAN_CHARS,
-    dropBodies,
     dropHereStrings,
     dropHeredocs,
-    heredocTerminator,
     stripQuoted,
     dropRedirections,
+    dropComments,
     segments,
-    dropCommentLines,
 };
 
 /**
@@ -219,17 +220,27 @@ function segments(text) {
 }
 
 /**
- * Drop whole-line comments.
+ * Drop comment text: PowerShell `<# … #>` blocks and every `#` that starts a
+ * word, to the end of its line.
  *
- * The per-segment pass never mistakes `# sleep 300` for a sleep — `#` is
- * the command word there — but the loop match runs on the whole text and
- * reads a commented-out loop as a real one. Only a `#` at the start of a
- * line (after whitespace) is a comment; heredoc bodies are already gone by
- * this point, so a `#` inside one was never a command anyway.
+ * Comments are not commands, so no pass may read them. The per-segment pass
+ * never mistook `# sleep 300` for a sleep — `#` is the command word there — but
+ * the whole-text passes (`Start-Sleep`, `.WaitForExit()`, the loop match) run
+ * before segmenting and used to read a commented-out call as a real one:
+ * `Get-Date # Start-Sleep 300` was refused. Stripping here, once, in
+ * {@link prepare}, is what keeps all three whole-text passes honest.
+ *
+ * A `#` only opens a comment at the start of a word — after whitespace, at the
+ * start of a line, or after a separator — so `a#b` and a `#` glued to an
+ * argument stay literal. Quoted passages are already replaced by the single
+ * word `quoted` when this runs, and heredoc and here-string bodies are already
+ * blanked, so neither can lose a command to this pass.
  *
  * @param {string} text - quote-stripped command text.
- * @returns {string}
+ * @returns {string} the text with every comment removed.
  */
-function dropCommentLines(text) {
-    return text.replace(/^[ \t]*#[^\n]*/gmu, '');
+function dropComments(text) {
+    return text
+        .replace(/<#[\s\S]*?#>/gu, ' ')
+        .replace(/(^|[\s;&|({])#[^\n]*/gu, '$1');
 }

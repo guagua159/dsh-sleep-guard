@@ -4,8 +4,9 @@
  */
 
 import { PACKAGE_MANAGERS, hasArg } from '../parse.js';
-import { SHORT_CIRCUIT, FOLLOW, KINDS, verdict } from './shared.js';
-import { dropCommentLines } from '../text.js';
+import { SHORT_CIRCUIT, KINDS, verdict } from './shared.js';
+import { dropComments } from '../text.js';
+import { formatSeconds } from '../format.js';
 
 export {
     toSeconds,
@@ -128,7 +129,14 @@ function pingBounded(args, platform) {
  * @returns {boolean} whether the invocation waits without a ceiling.
  */
 function unboundedProcessWait(word, args) {
-    const hasFlag = (name) => args.some((arg) => new RegExp(`^-${name}(?::\\S+)?$`, 'iu').test(arg));
+    // `-Wait` alone waits; `-Wait:$false` / `-Wait:0` does not, and `-Wait:$true`
+    // does. Reading the joined value keeps the two apart.
+    const hasFlag = (name) => args.some((arg) => {
+        const match = new RegExp(`^-${name}(?::(\\S+))?$`, 'iu').exec(arg);
+        if (match === null) return false;
+        const value = match[1];
+        return value === undefined || !/^(?:\$false|0|false)$/iu.test(value);
+    });
     const hasTimeout = () => {
         for (let i = 0; i < args.length; i += 1) {
             if (/^-Timeout(?::(\d+))?$/iu.test(args[i])) return true;
@@ -192,6 +200,21 @@ function devServerReason(word, args) {
 const START_SLEEP = /(?:^|[;&|({\n]|\s)Start-Sleep(?=\s|$)([^\n;|&}]*)/giu;
 
 /**
+ * How far past a loop head the `do` may sit, and how far past the `do` the
+ * `done` may sit, in characters.
+ *
+ * Both windows used to be narrow (300 and 2000), and a loop that exceeded either
+ * was invisible to this pass *and* to the per-segment pass, so a generated
+ * `for` over a long list with a `sleep` in the body was allowed outright. They
+ * are wider now, and bounded by {@link LOOP_HEAD_BUDGET} rather than by length:
+ * the rescans this pass can ask for are capped, so a wider window costs nothing
+ * on a pathological text.
+ */
+const LOOP_HEADER_CHARS = 4096;
+
+const LOOP_BODY_CHARS = 16384;
+
+/**
  * A `for`/`while`/`until` loop body that reaches a foreground `sleep N`.
  *
  * `segments()` runs first and splits `do sleep 30; done` at its separators, so
@@ -204,7 +227,16 @@ const START_SLEEP = /(?:^|[;&|({\n]|\s)Start-Sleep(?=\s|$)([^\n;|&}]*)/giu;
  * command is still refused, because a loop whose sleep is already over the
  * threshold blocks at least that long per pass.
  */
-const LOOP_SLEEP = /\b(?:for|while|until)\b([\s\S]{0,300}?)\bdo\b([\s\S]{0,2000}?)\bdone\b/giu;
+const LOOP_SLEEP = new RegExp(
+    `\\b(?:for|while|until)\\b([\\s\\S]{0,${LOOP_HEADER_CHARS}}?)\\bdo\\b([\\s\\S]{0,${LOOP_BODY_CHARS}}?)\\bdone\\b`,
+    'giu',
+);
+
+/** Loop heads the loop pass may scan before the rest of the text is skipped. */
+const LOOP_HEAD_BUDGET = 64;
+
+/** One `for`/`while`/`until` head, counted to bound the loop pass's rescans. */
+const LOOP_HEAD = /\b(?:for|while|until)\b/giu;
 
 /**
  * A foreground `sleep N` inside a loop body: not in a comment.
@@ -292,7 +324,24 @@ function sleepTotal(text, waits = false) {
  * @returns {string | null}
  */
 function loopReason(text, minSeconds) {
-    for (const match of dropCommentLines(text).matchAll(LOOP_SLEEP)) {
+    // The loop match costs a body rescan per loop head it starts, so a text with
+    // thousands of heads and one trailing `done` took 870 ms at 64 KiB. Nothing
+    // can match without a `done`, so its absence ends the pass at once; and the
+    // scan is confined to the first LOOP_HEAD_BUDGET heads, which bounds the
+    // rescans a pathological blob can ask for. Past that bound the text is
+    // treated as not a loop, which fails open.
+    if (!text.includes('done')) return null;
+    let scoped = text;
+    let heads = 0;
+    for (const head of text.matchAll(LOOP_HEAD)) {
+        heads += 1;
+        if (heads > LOOP_HEAD_BUDGET) {
+            scoped = text.slice(0, head.index);
+            break;
+        }
+    }
+    if (scoped === '') return null;
+    for (const match of scoped.matchAll(LOOP_SLEEP)) {
         const header = match[1] ?? '';
         const body = match[2] ?? '';
         const unbounded = UNBOUNDED_LOOP.test(header);
@@ -306,8 +355,8 @@ function loopReason(text, minSeconds) {
         const total = perPass * iterations;
         if (total < minSeconds) continue;
         return verdict(KINDS.LOOP, iterations > 1
-            ? `a loop holding ${total}s in the foreground (${iterations} x ${perPass}s)`
-            : `a ${total}s foreground sleep in a loop`);
+            ? `a loop holding ${formatSeconds(total)} in the foreground (${iterations} x ${formatSeconds(perPass)})`
+            : `a ${formatSeconds(total)} foreground sleep in a loop`);
     }
     return null;
 }

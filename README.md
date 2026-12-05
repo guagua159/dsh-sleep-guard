@@ -23,13 +23,13 @@ The agent cannot act while a foreground command is running. `sleep 300`, `tail -
 | `Start-Process -Wait`, `Wait-Process`, `Wait-Job`, `$p.WaitForExit()` | with no `-Timeout` / timeout argument; a bounded form (`-Timeout 60`, `WaitForExit(30000)`) is allowed |
 | `job_output` | `wait: true` with `timeout_ms` above the wait bound (5 minutes by default) |
 | `wait_agent` | `timeout_ms` above the wait bound (5 minutes by default) |
-| a `for`/`while`/`until` loop | whose body or condition reaches a `sleep`, when the loop as a whole holds the turn for 20 seconds or more; a `while true`/`while :` is refused whatever its body does, and a backgrounded `sleep` joined by a `wait` counts as foreground |
+| a `for`/`while`/`until` loop | whose body or condition reaches a `sleep`, when the loop as a whole holds the turn for 20 seconds or more; a `while true`/`while :` is refused whatever its body does, and a backgrounded `sleep` joined by a `wait` counts as foreground — at the top level too, so `sleep 300 & wait` is refused while `sleep 300 &` is not |
 
-Commands are split on `&&`, `||`, `;`, `|`, `&`, and line breaks — including a lone carriage return — before each segment is checked. A segment backgrounded with `&` returns immediately, so it is allowed: `sleep 300 &` costs nothing. Leading `VAR=value` assignments, wrappers such as `sudo`, `env`, `nohup`, `time`, `nice`, `stdbuf`, `command`, `exec`, and `busybox`, and command runners (`npx`, `bunx`, `pnpx`, `pnpm dlx`, `yarn exec`) are stepped over together with their own options, so `sudo -u root sleep 300` and `npx vite` are still seen. Heredoc bodies and PowerShell here-strings (`@'…'@`, `@"…"@`) are treated as file contents, not commands; `<<` inside arithmetic (`x=$((1<<n))`) is a bit shift and opens nothing. Quoted text is stripped first, so `echo "sleep 240"` is allowed — but an unpaired quote stays literal text, so `git commit -m don't care; sleep 300` no longer hides the sleep.
+Commands are split on `&&`, `||`, `;`, `|`, `&`, and line breaks — including a lone carriage return — before each segment is checked. A segment backgrounded with `&` returns immediately, so it is allowed: `sleep 300 &` costs nothing, unless a later bare `wait` joins it back into the foreground. Comments are dropped before every pass — a `#` that starts a word runs to the end of its line, and PowerShell `<# … #>` blocks go too — so `Get-Date # Start-Sleep 300` is not read as a sleep. Leading `VAR=value` assignments, wrappers such as `sudo`, `env`, `nohup`, `time`, `nice`, `stdbuf`, `command`, `exec`, and `busybox`, and command runners (`npx`, `bunx`, `pnpx`, `pnpm dlx`, `yarn exec`) are stepped over together with their own options, so `sudo -u root sleep 300` and `npx vite` are still seen. Heredoc bodies and PowerShell here-strings (`@'…'@`, `@"…"@`) are treated as file contents, not commands; `<<` inside arithmetic (`x=$((1<<n))`) is a bit shift and opens nothing. Quoted text is stripped first, so `echo "sleep 240"` is allowed — but an unpaired quote stays literal text, so `git commit -m don't care; sleep 300` no longer hides the sleep.
 
 A PowerShell assignment prefix is stripped before the command word is read. `$out = sleep 300`, `$out=sleep 300`, `$null = …`, `$a.b = …`, `$env:X = …` and `$script:x = …` all still run the command on the right of the `=`, so the left side must not be taken for the command name — which is exactly what happened while only the `VAR=value` form was recognised, and it hid every blocking call written that way. Chained assignments (`$a = $b = sleep 300`) are stripped too. A `$`-prefixed word that is not followed by `=` is left alone, because `$x sleep 300` is not valid PowerShell and guessing there would be inventing a rule.
 
-A loop is checked before the per-segment pass, because splitting on `;` cuts `do sleep 30; done` into pieces that no longer look like a loop. The hold is the whole loop, not one pass: `for i in $(seq 1 30); do sleep 10; done` is five minutes of a frozen turn even though no single sleep crosses the threshold. The iteration count is read from `$(seq 1 N)` or counted in a literal word list. The sleep may sit in the condition rather than the body — `while sleep 60; do …; done` checks, runs, checks again, and the check is the delay — so the header is read when the body has none. `while true` and `while :` have no exit path and are refused whatever their body does: a `while true; do echo x; done` never returns either. A backgrounded sleep in the body returns at once and is not the delay, unless a `wait` joins it — `for i in $(seq 1 40); do sleep 30 & wait; done` blocks for the full 20 minutes. Whole-line comments are dropped before this pass, so a commented-out `# while true; …` is not read as a real loop. A loop whose body and condition have no `sleep` — `for f in *.txt; do wc -l "$f"; done` — is allowed, because it ends when the glob does.
+A loop is checked before the per-segment pass, because splitting on `;` cuts `do sleep 30; done` into pieces that no longer look like a loop. The hold is the whole loop, not one pass: `for i in $(seq 1 30); do sleep 10; done` is five minutes of a frozen turn even though no single sleep crosses the threshold. The iteration count is read from `$(seq 1 N)` or counted in a literal word list. The sleep may sit in the condition rather than the body — `while sleep 60; do …; done` checks, runs, checks again, and the check is the delay — so the header is read when the body has none. `while true` and `while :` have no exit path and are refused whatever their body does: a `while true; do echo x; done` never returns either. A backgrounded sleep in the body returns at once and is not the delay, unless a `wait` joins it — `for i in $(seq 1 40); do sleep 30 & wait; done` blocks for the full 20 minutes, and `sleep 300 & wait` blocks for five. Comments are dropped before this pass, so a commented-out `# while true; …` is not read as a real loop. A loop whose body and condition have no `sleep` — `for f in *.txt; do wc -l "$f"; done` — is allowed, because it ends when the glob does. The loop pass is gated on a `done` being present and scans at most 64 loop heads, so a generated blob full of unbalanced heads costs a few milliseconds instead of a synchronous stall.
 
 A blocking wait spends the turn exactly like a foreground delay, so the two wait tools are bounded the same way. `job_output({ wait: true })` and `wait_agent` return as soon as their condition is met, so their `timeout_ms` is a ceiling rather than a planned delay — the limit is therefore generous (5 minutes) and does not forbid waiting. Exceeding it is refused with an instruction to shorten the ceiling or to read with `wait: false` between steps. `job_output` without `wait: true` returns at once and is never refused. The judge sees only the call, so a wait on a job that has already settled is refused too; the retry with a shorter ceiling then returns the output immediately.
 
@@ -37,11 +37,11 @@ A blocking wait spends the turn exactly like a foreground delay, so the two wait
 
 Running the same check over and over is the substitute for waiting: `docker ps`, look, `docker ps`, look. Each round costs a full turn, and it is exactly what the advice "lift the check out of the loop" is trying to stop.
 
-The same command more than **8 times inside 2 minutes** is refused, with the alternative named. The count is per mount and per command text after whitespace normalisation, so `docker   ps` and `docker ps` are one command. Backgrounded calls are not counted — that shape returns at once — and neither are calls refused for something else, since a refused command never ran.
+The same command more than **8 times inside 2 minutes** is refused, with the alternative named. The count is per agent and per command text after whitespace normalisation, so `docker   ps` and `docker ps` are one command, while two agents iterating on the same build are counted separately. Backgrounded calls are not counted — that shape returns at once — and neither are calls refused for something else, since a refused command never ran.
 
-The default is 8 rather than a tight 3 or 5 because the tight values were measured against real sessions and punished legitimate work: a `dotnet build` re-run while iterating on compile errors is the same command several times inside two minutes, and refusing it costs the agent its build. At 8, replaying 4,834 recorded shell calls refuses exactly one — a benchmark script run 9 times in 120 s, which is real polling. Set `pollRepeat: 5` for the tight setting.
+The default is 8 rather than a tight 3 or 5 because the tight values were measured against real sessions and punished legitimate work: a `dotnet build` re-run while iterating on compile errors is the same command several times inside two minutes, and refusing it costs the agent its build. At 8, replaying 4,832 recorded shell calls refuses exactly one — a benchmark script run 9 times in 120 s, which is real polling. Set `pollRepeat: 5` for the tight setting.
 
-This is the only state the guard keeps. It is bounded: expired entries are dropped on each pass and the table is cleared if it ever exceeds 256 commands, so a miss costs a missed refusal rather than a wrong one.
+This is the only state the guard keeps. It is bounded twice: expired entries are dropped on each pass, a command longer than 4 KiB is not a check and is never keyed at all, and the table is cleared once it reaches 256 commands — so a miss costs a missed refusal rather than a wrong one.
 
 ## What it refuses besides delays
 
@@ -52,14 +52,16 @@ These are refused **in the background as well**, unlike a delay. A background jo
 | Refused | Allowed by the flag that removes the prompt |
 | --- | --- |
 | `sudo …`, `ssh host …`, `scp`, `sftp` | `sudo -n`, `ssh -o BatchMode=yes`, `ssh -T` |
-| `less`, `more`, `man`, `vi`/`vim`/`nano`/`emacs`, `top`, `htop` | `less -F`, `emacs --batch`, `top -b` |
+| `less`, `more`, `man`, `vi`/`vim`/`nano`/`emacs`, `top`, `htop` | `less -F`, `man -P cat`, `emacs --batch`, `top -b` |
 | bare `node`, `python`, `irb`, `psql`, `mysql` | `node script.mjs`, `node -e`, `python setup.py`, `python -c`, `psql -c`, `psql -f` |
 | `rm -i`, `cp -i`, `mv -i` | `rm file`, `rm -rf build` |
 | `docker run -it`, `docker exec -it` | `docker run -d`, `docker exec box ls` |
 
 `-o` on `ssh`/`scp`/`sftp` is not a blanket exemption: it only passes a setting through, so `ssh -o ConnectTimeout=5 host` still asks for a password and `-o StrictHostKeyChecking=no` still asks about the host key. Only `-o BatchMode=yes` (joined or separate) turns the prompt off; `-T` alone disables the pseudo-terminal.
 
-A wrapper that only passes the terminal through does not hide the prompt behind it. `nohup`, `time`, `nice`, `stdbuf`, `command` and `exec` are stepped over — each with the options it consumes — so `nohup sudo apt update` and `nice -n 10 sudo apt update` are refused. `sudo` and `env` stop the walk: `sudo` prompts itself, and `env` may carry flags of its own.
+A wrapper that only passes the terminal through does not hide the prompt behind it. `nohup`, `time`, `nice`, `stdbuf`, `command`, `exec` and `env` are stepped over — each with the options it consumes — so `nohup sudo apt update`, `nice -n 10 sudo apt update` and `env ssh host uptime` are refused. `sudo` stops the walk because it prompts itself, unless it carries `-n` or `--non-interactive`: then it has declared it will not prompt, and the command behind it is the one that waits, so `sudo -n vim notes.txt` is refused while `sudo -n apt-get update` is not.
+
+`man` is refused unless it was told to send its page to a program that just prints: `man -P cat ls` and `man --pager=cat ls` return, `man --pager=less ls` still waits.
 
 An interpreter given a script argument runs a file and exits, so it is allowed; a database client given a name instead connects and waits, so `psql mydb` is refused while `psql -c "…" mydb` is not.
 
@@ -110,7 +112,7 @@ The path in `link:` is relative to the profile directory; adjust the number of `
 
 ## Configure
 
-Five values are adjustable from the patch layer; each keeps its shipped default when omitted, and a malformed value falls back to it rather than disabling the guard.
+Six values are adjustable from the patch layer; each keeps its shipped default when omitted, and a malformed value falls back to it rather than disabling the guard.
 
 ```yaml
 - insert:
@@ -122,9 +124,10 @@ Five values are adjustable from the patch layer; each keeps its shipped default 
         pollRepeat: 5                                     # default 8; 0 disables polling detection
         pollWindowMs: 60000                               # default 120000
         shellTools: ['bash', 'pwsh', 'shell']             # default: bash, pwsh, pwsh_persistent, shell, ops_bash
+        scriptPathTools: ['script_runner']                # default: none
 ```
 
-`minSeconds` is the shortest foreground delay worth refusing. `maxWaitMs` is the longest single blocking wait allowed, in milliseconds, for `job_output({ wait: true })` and `wait_agent`. `pollRepeat` and `pollWindowMs` bound polling; `pollRepeat: 0` turns that check off. `shellTools` replaces — not extends — the built-in list, so name every tool that carries a `command` argument in your profile. The settings are read once when the row mounts, so a change takes effect after a restart.
+`minSeconds` is the shortest foreground delay worth refusing. `maxWaitMs` is the longest single blocking wait allowed, in milliseconds, for `job_output({ wait: true })` and `wait_agent`. `pollRepeat` and `pollWindowMs` bound polling; `pollRepeat: 0` turns that check off. `shellTools` replaces — not extends — the built-in list, so name every tool that carries a `command` argument in your profile. `scriptPathTools` names the tools whose `command` is a path to a script file rather than a command line; a call to one of those carrying a non-empty `script_path` is excused, because the text that runs is not in this call. It is empty by default: no shipped shell tool declares `script_path`, and since the host accepts undeclared arguments, trusting the property alone would let any caller switch the guard off for one call. The settings are read once when the row mounts, so a change takes effect after a restart.
 
 ## Limits
 
@@ -147,7 +150,7 @@ Nested quoting, command substitution, subshells, and `if`/`then` blocks all hide
 
 A `for`/`while`/`until` loop **is** covered, because its delay is spelled out in the loop header and body even when the `;` separators split it. A loop is only measured by the `sleep` calls inside it: a loop whose body runs a slow external program (`for i in 1 2 3 4 5 6; do ./bench.exe; done`) is not refused, since nothing in the text says how long that program takes.
 
-Two further bounds apply, both failing open. A command longer than 64 KiB is analyzed only up to that cut, since real calls average a few hundred characters and scanning a megabyte costs milliseconds per tool call. A heredoc with no terminator swallows the lines after it in real shells too, so `echo hi << x` followed by `sleep 300` is allowed: bash treats the sleep as file content.
+Two further bounds apply, both failing open. A command longer than 64 KiB is analyzed only up to that cut, since real calls average a few hundred characters and scanning a megabyte costs milliseconds per tool call. A heredoc with no terminator swallows the lines after it in real shells too, so `echo hi << x` followed by `sleep 300` is allowed: bash treats the sleep as file content. The loop pass reads at most 64 loop heads and needs a `done` to be present at all, so a generated blob of unbalanced heads is left unanalysed rather than scanned to the last byte.
 
 `tail -f --pid=N` is refused on purpose: it ends only when the watched process exits, which may be never or an hour from now.
 
@@ -157,7 +160,7 @@ Two further bounds apply, both failing open. A command longer than 64 KiB is ana
 node test/test.mjs
 ```
 
-427 cases across detection, guard exemptions, interactive commands, polling bounds, prompt bounds, config handling, blocked-wait bounds, loop bounds, refusal guidance, logging bounds, the prompt-section contract, the kind-to-guidance contract, and a false-positive watch list; exit code 0 means all pass. `test/ab.mjs` measures the foreground-versus-background wall-clock difference and the guard's own per-call cost.
+495 cases across detection, guard exemptions, interactive commands, polling bounds, prompt bounds, config handling, blocked-wait bounds, loop bounds, refusal guidance, logging bounds, per-agent state, detector cost bounds, the prompt-section contract, the kind-to-guidance contract, and a false-positive watch list; exit code 0 means all pass. `test/ab.mjs` measures the foreground-versus-background wall-clock difference and the detector's own per-call cost.
 ## License
 
 MIT

@@ -10,8 +10,9 @@ The agent cannot act while a foreground command is running. `sleep 300`, `tail -
 
 | Command | Condition |
 | --- | --- |
-| `sleep` | 20 seconds or more, including `20s`, `2m`, `1h`, `1d` suffixes and absolute paths such as `/usr/bin/sleep` |
-| `Start-Sleep` | 20 seconds or more, in the flag form (`-Seconds 60`, `-Milliseconds:30000`, abbreviable to `-s` / `-m`) and the positional form (`Start-Sleep 60`, `Sleep 60`) |
+| `sleep` | 20 seconds or more, including `20s`, `2m`, `1h`, `1d` suffixes, absolute paths such as `/usr/bin/sleep`, a quoted literal (`sleep "300"`), and several operands summed the way GNU `sleep` adds them (`sleep 12 12` is 24 s) |
+| `Start-Sleep` | 20 seconds or more, in the flag form (`-Seconds 60`, `-Milliseconds:30000`, abbreviable to `-s` / `-m`) and the positional form (`Start-Sleep 60`, `Sleep 60`); only in command position, so `echo Start-Sleep 30` is not a delay |
+| `$( … )`, backticks, `sh|bash|dash|zsh|ksh -c`, `pwsh -Command` | when the inner text is itself a refused form (`echo $(sleep 300)`, `bash -c "sleep 300"`); nested to a bounded depth |
 | `tail` | `-f`, `-F`, `--follow`, `--follow=name` |
 | `ping`, `ping6` | runs until interrupted: on MSYS/Linux any call without `-c N`, on Windows only `-t`. A bare Windows `ping host` sends four echoes and returns in about 3 s, so it is allowed; `-h`, `--help`, `-V`, and `--version` print and return everywhere |
 | `watch` | always, except `--version` / `--help` |
@@ -20,10 +21,10 @@ The agent cannot act while a foreground command is running. `sleep 300`, `tail -
 | `vite` | except `build` and `optimize`, which exit |
 | `nodemon`, `webpack serve` | always, except `--version` / `--help` |
 | `npm`/`pnpm`/`yarn`/`bun` `start`, `dev`, `serve`, `watch`, `run <one of those>` | always |
-| `Start-Process -Wait`, `Wait-Process`, `Wait-Job`, `$p.WaitForExit()` | with no `-Timeout` / timeout argument; a bounded form (`-Timeout 60`, `WaitForExit(30000)`) is allowed |
+| `Start-Process -Wait`, `Wait-Process`, `Wait-Job`, `$p.WaitForExit()` | with no `-Timeout` / timeout argument; a bounded form (`-Timeout 60`, `WaitForExit(30000)`) is allowed. `WaitForExit()` counts only in command position, so `echo $p.WaitForExit()` is not a wait |
 | `job_output` | `wait: true` with `timeout_ms` above the wait bound (5 minutes by default) |
 | `wait_agent` | `timeout_ms` above the wait bound (5 minutes by default) |
-| a `for`/`while`/`until` loop | whose body or condition reaches a `sleep`, when the loop as a whole holds the turn for 20 seconds or more; a `while true`/`while :` is refused whatever its body does, and a backgrounded `sleep` joined by a `wait` counts as foreground — at the top level too, so `sleep 300 & wait` is refused while `sleep 300 &` is not |
+| a `for`/`while`/`until` loop | whose body or condition reaches a `sleep`, when the loop as a whole holds the turn for 20 seconds or more; a `while true`/`while :` is refused whatever its body does, and a backgrounded `sleep` joined by a `wait` counts as foreground — at the top level too, so `sleep 300 & wait` is refused while `sleep 300 &` is not. The joining `wait` may carry shell job operands (`wait $!`, `wait 1`, `wait %1`) |
 
 Commands are split on `&&`, `||`, `;`, `|`, `&`, and line breaks — including a lone carriage return — before each segment is checked. A segment backgrounded with `&` returns immediately, so it is allowed: `sleep 300 &` costs nothing, unless a later bare `wait` joins it back into the foreground. Comments are dropped before every pass — a `#` that starts a word runs to the end of its line, and PowerShell `<# … #>` blocks go too — so `Get-Date # Start-Sleep 300` is not read as a sleep. Leading `VAR=value` assignments, wrappers such as `sudo`, `env`, `nohup`, `time`, `nice`, `stdbuf`, `command`, `exec`, and `busybox`, and command runners (`npx`, `bunx`, `pnpx`, `pnpm dlx`, `yarn exec`) are stepped over together with their own options, so `sudo -u root sleep 300` and `npx vite` are still seen. Heredoc bodies and PowerShell here-strings (`@'…'@`, `@"…"@`) are treated as file contents, not commands; `<<` inside arithmetic (`x=$((1<<n))`) is a bit shift and opens nothing. Quoted text is stripped first, so `echo "sleep 240"` is allowed — but an unpaired quote stays literal text, so `git commit -m don't care; sleep 300` no longer hides the sleep.
 
@@ -86,7 +87,7 @@ Measured on 88 blocked commands replayed from a session archive, the longer mess
 - `run_in_background: true` — the command is meant to outlive the step.
 - A non-empty `script_path` — the contents are not part of this call and are not read.
 - Tools other than `bash`, `pwsh`, `pwsh_persistent`, `shell`, and `ops_bash`, apart from the two bounded wait tools. `bash` and `pwsh` also cover the persistent variants, which register under the same names and take no `run_in_background`. `ops_bash` comes from the separate [dsh-ops](https://www.npmjs.com/package/dsh-ops) package; `pwsh_persistent` and `shell` are not registered by any shipped package. All three names are kept for profiles that do install a matching tool and never match otherwise.
-- Anything the detector throws on. Every path fails open: a guard bug must never block an unrelated command. The failure is logged through `ctx.logger.warn` so a broken detector does not look like a working guard. Refusal logging is bounded: at most 100 lines per mount and at most one line per second, with the count of suppressed lines reported on the next line that is written. A guard firing in a loop cannot flood the session log.
+- Anything the detector throws on. Every path fails open: a guard bug must never block an unrelated command. The failure is logged through `ctx.logger.warn` so a broken detector does not look like a working guard. Refusal logging is bounded: at most 100 lines per mount and at most one line per second, with the count of suppressed lines reported on the next line that is written. A guard firing in a loop cannot flood the session log, and a run of suppressions still emits an occasional summary so a long refusal streak stays visible.
 
 It is hygiene, not a security boundary. Destructive-command analysis stays with a dedicated tool such as cc-safety-net, which parses shell structure far more thoroughly than this package tries to.
 
@@ -134,19 +135,21 @@ Six values are adjustable from the patch layer; each keeps its shipped default w
 Detection is pattern-based, not a shell parser. These forms are **not** refused:
 
 ```sh
-bash -c "sleep 300"
-sh -c "tail -f x"
 eval "sleep 300"
 xargs sleep 300
 find . -exec sleep 300 \;
 (sleep 300)
 if true; then sleep 300; fi
-$(sleep 300)
-`sleep 300`
 timeout 10 sleep 300
 ```
 
-Nested quoting, command substitution, subshells, and `if`/`then` blocks all hide the command from a per-segment regex. Closing that gap needs an AST walker over a real shell parser; this package stays dependency-free, so the gap is documented instead of papered over.
+Command substitution (`$(sleep 300)`, `` `sleep 300` ``) and a shell payload
+(`bash -c "sleep 300"`, `sh -c "tail -f x"`, `pwsh -Command …`) **are** covered:
+the inner text is extracted and run through the same detectors, to a bounded
+depth. Eval, `xargs`, `find -exec`, subshells and `if`/`then` blocks still hide
+the command from a per-segment regex. Closing those needs an AST walker over a
+real shell parser; this package stays dependency-free, so the gap is documented
+instead of papered over.
 
 A `for`/`while`/`until` loop **is** covered, because its delay is spelled out in the loop header and body even when the `;` separators split it. A loop is only measured by the `sleep` calls inside it: a loop whose body runs a slow external program (`for i in 1 2 3 4 5 6; do ./bench.exe; done`) is not refused, since nothing in the text says how long that program takes.
 
@@ -160,7 +163,7 @@ Two further bounds apply, both failing open. A command longer than 64 KiB is ana
 node test/test.mjs
 ```
 
-495 cases across detection, guard exemptions, interactive commands, polling bounds, prompt bounds, config handling, blocked-wait bounds, loop bounds, refusal guidance, logging bounds, per-agent state, detector cost bounds, the prompt-section contract, the kind-to-guidance contract, and a false-positive watch list; exit code 0 means all pass. `test/ab.mjs` measures the foreground-versus-background wall-clock difference and the detector's own per-call cost.
+518 cases across detection, guard exemptions, interactive commands, polling bounds, prompt bounds, config handling, blocked-wait bounds, loop bounds, refusal guidance, logging bounds, per-agent state, detector cost bounds, the prompt-section contract, the kind-to-guidance contract, and a false-positive watch list; exit code 0 means all pass. `test/ab.mjs` measures the foreground-versus-background wall-clock difference and the detector's own per-call cost.
 ## License
 
 MIT

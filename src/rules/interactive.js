@@ -3,7 +3,7 @@
  * REPL, a container handed the terminal.
  */
 
-import { basename, stripAssignment, hasArg } from '../parse.js';
+import { basename, stripAssignment, hasArg, WRAPPER_VALUE_OPTIONS } from '../parse.js';
 import { SHORT_CIRCUIT } from './shared.js';
 
 export {
@@ -164,7 +164,14 @@ function headOf(segment) {
             // The wrapper that prompts is the answer, unless it said it will not.
             if (!words.slice(i + 1).some(arg => SUDO_NON_INTERACTIVE.has(arg))) break;
             i += 1;
-            while (i < words.length && words[i].startsWith('-')) i += 1;
+            // Skip options and the values of options that take one: `sudo -u root
+            // vim` must reach vim, not stop at `root`.
+            const valueOptions = WRAPPER_VALUE_OPTIONS.get('sudo');
+            while (i < words.length) {
+                if (words[i] === '--') { i += 1; break; }
+                if (!words[i].startsWith('-')) break;
+                i += valueOptions.has(words[i]) ? 2 : 1;
+            }
             continue;
         }
         if (!TRANSPARENT_WRAPPERS.has(word)) break;

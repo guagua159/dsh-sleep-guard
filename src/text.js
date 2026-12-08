@@ -14,6 +14,7 @@ export {
     stripQuoted,
     dropRedirections,
     dropComments,
+    nestedCommands,
     segments,
 };
 
@@ -159,6 +160,14 @@ function heredocTerminator(line) {
  * done` the list length decides how many times the body runs, and collapsing the
  * quotes to nothing would read the loop as a single pass.
  *
+ * A quoted passage that is a *single literal value* is kept verbatim instead of
+ * replaced: `sleep "30"` really sleeps, `ssh -o "BatchMode=yes"` really disables
+ * the prompt, and `man -P "cat"` really uses cat as the pager. A quoted passage
+ * that is itself a command (`bash -c 'sleep 30'`) must stay readable so the
+ * nested-command pass can find the delay. Keeping a value only when it is one
+ * word (no whitespace) means a prose argument such as `echo "sleep 240"` is
+ * still blanked and cannot become a command.
+ *
  * @param {string} command
  * @returns {string}
  */
@@ -174,7 +183,16 @@ function stripQuoted(command) {
                 i += 1;
                 continue;
             }
-            out += ' quoted ';
+            const value = command.slice(i + 1, closing);
+            // Keep a quoted literal that is one word (number, key=value, program
+            // name or variable). Keep a multi-word passage only when the quote
+            // sits in a shell-command position (`bash -c 'tail -f x'`), because
+            // that text is a command this plugin must be able to read. A quoted
+            // argument after an ordinary word (`echo "sleep 240"`) stays a
+            // placeholder, which is what keeps prose from looking like a call.
+            const oneWord = /^[A-Za-z0-9_$@%.:=+\-\/]+$/u.test(value);
+            const commandSlot = /(?:^|[\s;|&(])(?:-c|-Command|--command)\s*$/iu.test(command.slice(0, i));
+            out += oneWord || commandSlot ? value : ' quoted ';
             i = closing + 1;
             continue;
         }
@@ -243,4 +261,38 @@ function dropComments(text) {
     return text
         .replace(/<#[\s\S]*?#>/gu, ' ')
         .replace(/(^|[\s;&|({])#[^\n]*/gu, '$1');
+}
+
+/**
+ * Shell command substitutions (`$(...)`, backticks) and `sh -c` / `bash -c`
+ * payloads hide a blocking command inside what is otherwise a safe outer
+ * command. Extract the inner text so the ordinary detectors can see it.
+ *
+ * Bounded in depth and size: a pathological blob cannot make this recursive
+ * pass quadratic, and past the limits the text fails open.
+ *
+ * @param {string} text - quote-stripped command text.
+ * @param {number} [depth] - current recursion depth.
+ * @returns {string} inner command texts joined by newlines.
+ */
+function nestedCommands(text, depth = 0) {
+    if (depth >= 3 || text.length > 65536) return '';
+    const found = [];
+    // $( ... ) with balanced parentheses (one nesting level inside is enough).
+    for (const match of text.matchAll(/\$\(([^()]*)\)/gu)) {
+        found.push(match[1]);
+    }
+    // Backticks: only pairs on the same line; a lone backtick stays literal.
+    for (const match of text.matchAll(/`([^`\n]+)`/gu)) {
+        found.push(match[1]);
+    }
+    // `sh|bash|dash|zsh|ksh -c <payload>` / `pwsh -Command <payload>`.
+    // When stripQuoted kept a command-like payload verbatim there are no
+    // quotes left, so accept the next word(s) up to a shell separator as the
+    // payload (`bash -c sleep 30`).
+    for (const match of text.matchAll(/\b(?:sh|bash|dash|zsh|ksh|pwsh|powershell)\s+(?:-c|-Command)\s+(?:"([^"]*)"|'([^']*)'|([^;&|\n]+))/giu)) {
+        found.push(match[1] ?? match[2] ?? match[3] ?? '');
+    }
+    if (found.length === 0) return '';
+    return found.map(inner => `${inner}\n${nestedCommands(inner, depth + 1)}`).join('\n');
 }

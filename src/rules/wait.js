@@ -47,7 +47,10 @@ function waitReason(toolName, args, maxWaitMs) {
     if (!WAIT_TOOLS.has(toolName)) return null;
     // `job_output` without `wait: true` reads what is already there and returns.
     if (toolName === 'job_output' && args.wait !== true) return null;
-    const requested = typeof args.timeout_ms === 'number' && Number.isFinite(args.timeout_ms)
+    const requested = typeof args.timeout_ms === 'number'
+        && Number.isFinite(args.timeout_ms)
+        && Number.isInteger(args.timeout_ms)
+        && args.timeout_ms > 0
         ? args.timeout_ms
         : DEFAULT_WAIT_MS;
     if (requested <= maxWaitMs) return null;

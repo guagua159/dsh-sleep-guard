@@ -23,11 +23,11 @@
 // parsing, and the three rule groups. This file owns the row: settings, the
 // prompt section, refusal wording and logging, and the guard that ties them.
 
-import { MAX_SCAN_CHARS, dropHereStrings, dropHeredocs, stripQuoted, dropRedirections, dropComments, segments } from './src/text.js';
+import { MAX_SCAN_CHARS, dropHereStrings, dropHeredocs, stripQuoted, dropRedirections, dropComments, nestedCommands, segments } from './src/text.js';
 import { commandOf, hasArg } from './src/parse.js';
 import { formatSeconds } from './src/format.js';
 import { FOLLOW, SHORT_CIRCUIT, KINDS, verdict } from './src/rules/shared.js';
-import { sleepSeconds, pingBounded, unboundedProcessWait, WAIT_FOR_EXIT, devServerReason, START_SLEEP, loopReason } from './src/rules/delay.js';
+import { sleepSeconds, pingBounded, unboundedProcessWait, WAIT_FOR_EXIT, devServerReason, START_SLEEP, inCommandPosition, loopReason } from './src/rules/delay.js';
 import { interactiveReason } from './src/rules/interactive.js';
 import { waitReason } from './src/rules/wait.js';
 
@@ -141,8 +141,12 @@ function createPollCounter(limit, windowMs) {
     };
 }
 
-/** A segment whose whole command is a bare `wait`, joining backgrounded work. */
-const BARE_WAIT = /^\s*wait\s*$/iu;
+/**
+ * A segment whose whole command is `wait` with either no operands or shell job
+ * operands (`wait $!`, `wait 1`, `wait %1`) — all join backgrounded work. The
+ * trailing `\s+` keeps `waitfor` (a different command) from matching.
+ */
+const BARE_WAIT = /^\s*wait(?:\s+(?:\$!|%?\d+|\$\d+))*\s*$/iu;
 
 /**
  * Longest prompt section this plugin will inject, in characters.
@@ -319,22 +323,38 @@ function interactiveIn(text) {
  */
 export function findBlocking(command, minSeconds = MIN_SECONDS, platform = process.platform) {
     const text = prepare(command);
-    const found = text === null ? null : blockingIn(text, minSeconds, platform);
+    const found = text === null ? null : blockingVerdict(text, minSeconds, platform);
     return found === null ? null : found.reason;
+}
+
+/**
+ * Judge prepared text, including nested commands (`$(sleep 30)`, `bash -c
+ * 'sleep 30'`) that hide a delay from the outer command's segments.
+ */
+function blockingVerdict(text, minSeconds, platform) {
+    let found = blockingIn(text, minSeconds, platform);
+    if (found === null) {
+        const inner = nestedCommands(text);
+        if (inner !== '') found = blockingIn(inner, minSeconds, platform);
+    }
+    return found;
 }
 
 /** {@link findBlocking} on already-prepared text, as a verdict. */
 function blockingIn(text, minSeconds, platform = process.platform) {
 
-    // PowerShell has its own delay cmdlet, which may sit inside a block.
+    // PowerShell has its own delay cmdlet, which may sit inside a block. The
+    // regex finds the verb anywhere; only command position counts, so prose
+    // that merely names it (`echo Start-Sleep 30`) stays allowed.
     for (const match of text.matchAll(START_SLEEP)) {
+        if (!inCommandPosition(text, match.index)) continue;
         const args = (match[1] ?? '').split(/\s+/u).filter(word => word !== '');
         const seconds = sleepSeconds(args);
         if (seconds !== null && seconds >= minSeconds) return verdict(KINDS.SLEEP, `a ${formatSeconds(seconds)} foreground sleep`);
     }
 
     // A method call, not a command word, so no segment sees it: `$p.WaitForExit()`
-    // waits as long as the process runs.
+    // waits as long as the process runs. Prose mentioning the name stays allowed.
     if (WAIT_FOR_EXIT.test(text)) return verdict(KINDS.PROCESS, 'a `WaitForExit()` call with no timeout that lasts as long as the process does');
 
     // A loop hides its delay from the per-segment check, so it is matched first.
@@ -546,19 +566,30 @@ export function apply(ctx, config) {
     // Logging must never be the reason a tool call fails, so it is also guarded:
     // `checkGuards()` calls the guard without a try/catch of its own.
     let logged = 0;
-    let lastLogAt = 0;
+    // performance.now() is monotonic: a wall-clock adjustment cannot make the
+    // gap negative and suppress every subsequent refusal line.
+    let lastLogAt = -Infinity;
     let suppressed = 0;
+    let suppressedAt = -Infinity;
     const note = (reason) => {
         try {
-            const now = Date.now();
+            const now = performance.now();
             if (logged >= LOG_LIMIT || now - lastLogAt < LOG_GAP_MS) {
                 suppressed += 1;
+                // If suppression has lasted a while, emit one summary so a
+                // long run of refusals is still visible in the log.
+                if (suppressed >= 8 && now - suppressedAt >= 5000) {
+                    ctx.logger?.warn?.(`[dsh-sleep-guard] ${suppressed} refusal(s) not logged; last: ${reason}`);
+                    suppressed = 0;
+                    suppressedAt = now;
+                }
                 return;
             }
             logged += 1;
             lastLogAt = now;
             const tail = suppressed === 0 ? '' : ` (${suppressed} more refusal(s) not logged)`;
             suppressed = 0;
+            suppressedAt = now;
             ctx.logger?.warn?.(`[dsh-sleep-guard] refused ${reason}${tail}`);
         } catch {
             // A broken logger is not worth failing a tool call over.
@@ -644,7 +675,7 @@ export function apply(ctx, config) {
             const backgrounded = args.run_in_background === true;
             const blocking = interactive !== null
                 ? interactive
-                : (backgrounded || text === null ? null : blockingIn(text, minSeconds));
+                : (backgrounded || text === null ? null : blockingVerdict(text, minSeconds, process.platform));
             if (blocking !== null) {
                 note(blocking.reason);
                 const consequence = interactive !== null

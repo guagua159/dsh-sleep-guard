@@ -110,6 +110,16 @@ const INTERACTIVE = [
     ['other', 'git status', 'ALLOW'],
     ['other', 'echo "sudo vim file"', 'ALLOW'],
     ['other', 'cd /tmp && vim notes.txt', 'BLOCK'],
+
+    // --- regressions: sudo value-taking options and quoted safe flags ---
+    ['sudo', 'sudo -n -u root vim x', 'BLOCK'],
+    ['sudo', 'sudo -n -g staff ssh host', 'BLOCK'],
+    ['sudo', 'sudo -n -u root ssh host', 'BLOCK'],
+    ['ssh', 'ssh -o "BatchMode=yes" host uptime', 'ALLOW'],
+    ['ssh', "ssh -o 'BatchMode=yes' host uptime", 'ALLOW'],
+    ['ssh', 'scp -o "BatchMode=yes" a b', 'ALLOW'],
+    ['pager', 'man -P "cat" ls', 'ALLOW'],
+    ['pager', 'man --pager="cat" ls', 'ALLOW'],
 ];
 
 /** Detector cases: category, command line, expected verdict. */
@@ -367,6 +377,24 @@ const DETECT = [
     ['quoting', "echo don't; sleep 300", 'BLOCK'],
     ['quoting', "echo it's fine", 'ALLOW'],
     ['quoting', 'echo "unterminated; sleep 300', 'BLOCK'],
+
+    // --- regressions: quoted sleep durations, summed operands, nesting, wait args ---
+    ['sleep', 'sleep "30"', 'BLOCK'],
+    ['sleep', "sleep '30'", 'BLOCK'],
+    ['sleep', 'sleep 12 12', 'BLOCK'],
+    ['sleep', 'echo $(sleep 30)', 'BLOCK'],
+    ['sleep', 'x=$(sleep 30)', 'BLOCK'],
+    ['sleep', "bash -c 'sleep 30'", 'BLOCK'],
+    ['sleep', 'sh -c "sleep 30"', 'BLOCK'],
+    ['loop', 'sleep 30 & wait $!', 'BLOCK'],
+    ['loop', 'sleep 30 & wait 1', 'BLOCK'],
+    ['loop', 'sleep 30 & wait %1', 'BLOCK'],
+    // false positives from whole-text regexes must stay allowed
+    ['other', 'echo Start-Sleep 30', 'ALLOW'],
+    ['other', 'grep Start-Sleep src/', 'ALLOW'],
+    ['other', 'echo $p.WaitForExit()', 'ALLOW'],
+    ['other', 'echo $(date)', 'ALLOW'],
+    ['other', "bash -c 'echo hi'", 'ALLOW'],
 
     // --- heredoc bodies are file contents, not commands ---
     ['heredoc', "cat > run.sh <<'EOF'\nsleep 300\nEOF", 'ALLOW'],

@@ -5,7 +5,6 @@
 
 import { PACKAGE_MANAGERS, hasArg } from '../parse.js';
 import { SHORT_CIRCUIT, KINDS, verdict } from './shared.js';
-import { dropComments } from '../text.js';
 import { formatSeconds } from '../format.js';
 
 export {
@@ -16,6 +15,7 @@ export {
     WAIT_FOR_EXIT,
     devServerReason,
     START_SLEEP,
+    inCommandPosition,
     loopReason,
 };
 
@@ -45,24 +45,40 @@ function toSeconds(text) {
  * The foreground delay a `sleep` / `Start-Sleep` invocation asks for.
  *
  * Handles the flag form (`-Seconds 60`, `-Milliseconds:30000`, the `-s` / `-m`
- * prefixes PowerShell allows) and the positional form (`Start-Sleep 60`). A
- * non-literal argument such as `$t` is not evaluated, which fails open.
+ * prefixes PowerShell allows) and the positional form (`Start-Sleep 60`). GNU
+ * sleep also accepts several operands and waits for their sum (`sleep 12 12`
+ * is 24 s), so every literal operand is accumulated. A non-literal argument
+ * such as `$t` is not evaluated, which fails open.
  *
  * @param {string[]} args
  * @returns {number | null} seconds, or null when no literal delay is present.
  */
 function sleepSeconds(args) {
+    let total = 0;
+    let found = false;
     for (let i = 0; i < args.length; i += 1) {
         const token = args[i];
+        let matched = false;
         for (const [pattern, scale] of [[SECOND_FLAG, 1], [MILLI_FLAG, 0.001]]) {
             const match = pattern.exec(token);
             if (match === null) continue;
-            const seconds = toSeconds(match[1] ?? args[i + 1]);
-            return seconds === null ? null : seconds * scale;
+            const value = match[1] ?? args[i + 1];
+            const seconds = toSeconds(value);
+            if (seconds === null) return null;
+            total += seconds * scale;
+            if (match[1] === undefined) i += 1; // flag consumed its separate value
+            found = true;
+            matched = true;
+            break;
         }
-        if (!token.startsWith('-')) return toSeconds(token);
+        if (matched) continue;
+        if (token.startsWith('-')) continue; // unrelated flag, fail open on its intent
+        const seconds = toSeconds(token);
+        if (seconds === null) return null;
+        total += seconds;
+        found = true;
     }
-    return null;
+    return found ? total : null;
 }
 
 /** `ping` flags that bound the run: a numeric count, joined or separate. */
@@ -157,8 +173,16 @@ function unboundedProcessWait(word, args) {
     return false;
 }
 
-/** An unbounded `.WaitForExit()` in a segment, as a regex over prepared text. */
-const WAIT_FOR_EXIT = /\.\s*WaitForExit\s*\(\s*\)/iu;
+/**
+ * An unbounded `.WaitForExit()` call, as a regex over prepared text.
+ *
+ * The call must sit in *command position* — at the start of the command or
+ * after a statement separator — because a method call is a statement, and prose
+ * that merely names it (`echo $p.WaitForExit()`) is not. Requiring the position
+ * rather than blacklisting a few printing verbs keeps the rule honest for
+ * `ls; $proc.WaitForExit()` without inventing a list to maintain.
+ */
+const WAIT_FOR_EXIT = /(?:^|[;&|({\n=])\s*[$\w.]+\s*\.\s*WaitForExit\s*\(\s*\)/iu;
 
 /** Script names that start a long-running dev server. */
 const DEV_SCRIPTS = new Set(['start', 'dev', 'serve', 'watch']);
@@ -196,8 +220,34 @@ function devServerReason(word, args) {
     return null;
 }
 
-/** `Start-Sleep` anywhere in a command, including inside a PowerShell block. */
-const START_SLEEP = /(?:^|[;&|({\n]|\s)Start-Sleep(?=\s|$)([^\n;|&}]*)/giu;
+/**
+ * `Start-Sleep` and the arguments that follow it.
+ *
+ * The regex only finds the verb; whether it sits in *command position* is
+ * decided by {@link inCommandPosition}, because that needs the text before the
+ * match. Prose or search text that merely names the verb (`echo Start-Sleep 30`,
+ * `grep Start-Sleep src/`) is not in command position and stays allowed, while
+ * `Start-Sleep 30`, `ls; Start-Sleep 30` and `$out = Start-Sleep 30` are.
+ */
+const START_SLEEP = /\bStart-Sleep(?=\s|$)([^\n;|&}]*)/giu;
+
+/**
+ * Whether the word starting at `index` is in command position.
+ *
+ * True at the start of the text, after a statement separator, after a pipeline
+ * or `&&`/`||`, and on the right-hand side of a PowerShell assignment. False
+ * after an ordinary word, which is what keeps `echo Start-Sleep 30` allowed.
+ *
+ * @param {string} text
+ * @param {number} index - offset of the word being judged.
+ * @returns {boolean}
+ */
+function inCommandPosition(text, index) {
+    const before = text.slice(0, index).replace(/\s+$/u, '');
+    if (before === '') return true;
+    if (/[;&|({\n]$/u.test(before)) return true;
+    return /\$\w+\s*=\s*$/u.test(before);
+}
 
 /**
  * How far past a loop head the `do` may sit, and how far past the `do` the

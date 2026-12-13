@@ -37,18 +37,25 @@ export function runBenchLayer() {
 
         // The preprocessing passes must not cost a scan of the text per occurrence.
         const SHAPES = [
-            ['unterminated block comments', 'literal text <# '.repeat(4096)],
-            ['dense quotes', ' "ok"'.repeat(13107)],
-            ['many Start-Sleep mentions', 'echo Start-Sleep 30; '.repeat(3121)],
+            // Each ceiling separates this pass's linear cost from the quadratic
+            // cost it had before the tail reads were bounded, and leaves room
+            // for a runner several times slower than the machine it was tuned
+            // on. A single shared ceiling cannot do both: dense quotes cost
+            // about 20 ms here against 104 ms before the fix, so 25 ms failed
+            // on every CI runner slower than this one while a quadratic
+            // regression would still have passed at 60 ms.
+            ['unterminated block comments', 'literal text <# '.repeat(4096), 25],
+            ['dense quotes', ' "ok"'.repeat(13107), 100],
+            ['many Start-Sleep mentions', 'echo Start-Sleep 30; '.repeat(3121), 50],
         ];
-        for (const [label, command] of SHAPES) {
+        for (const [label, command, ceiling] of SHAPES) {
             findBlocking(command);
             const startedShape = performance.now();
             findBlocking(command);
             const shapeElapsed = performance.now() - startedShape;
-            const linear = shapeElapsed < 25;
+            const linear = shapeElapsed < ceiling;
             bump('performance', linear);
-            if (!linear) failures.push({ category: 'performance', command: `64 KiB of ${label}`, expected: '< 25ms', actual: `${shapeElapsed.toFixed(0)}ms`, detail: '' });
+            if (!linear) failures.push({ category: 'performance', command: `64 KiB of ${label}`, expected: `< ${ceiling}ms`, actual: `${shapeElapsed.toFixed(0)}ms`, detail: '' });
         }
 
         // The tail reads must still see what a whole-prefix read saw.

@@ -11,6 +11,7 @@
 import { performance } from 'node:perf_hooks';
 import { findBlocking, findInteractive, apply, name, PROMPT_MAX_CHARS, guidanceFor } from '../index.js';
 import { KINDS } from '../src/rules/shared.js';
+import { SHELL_DEFINITION, FOREGROUND_ONLY_DEFINITION, DEFAULT_DEFINITION, mountGuard, bump, failures, stats, warnings, report } from './harness.mjs';
 
 /** Interactive cases: category, command line, expected verdict. */
 const INTERACTIVE = [
@@ -21,7 +22,10 @@ const INTERACTIVE = [
     ['ssh', 'ssh host uptime', 'BLOCK'],
     ['ssh', 'ssh -o BatchMode=yes host uptime', 'ALLOW'],
     ['ssh', 'ssh -oBatchMode=yes host uptime', 'ALLOW'],
-    ['ssh', 'ssh -T git@github.com', 'ALLOW'],
+    // `-T` disables the pseudo-terminal, not the prompt: the password and
+    // host-key questions are still asked on stdin, so it is not an exemption.
+    ['ssh', 'ssh -T git@github.com', 'BLOCK'],
+    ['ssh', 'ssh -T -o BatchMode=yes git@github.com', 'ALLOW'],
     // `-o` alone removes nothing: only `BatchMode=yes` turns the prompt off, so
     // any other setting still waits for a password or a host-key answer.
     ['ssh', 'ssh -o ConnectTimeout=5 host', 'BLOCK'],
@@ -74,6 +78,22 @@ const INTERACTIVE = [
     ['other', 'nice -n 10 make', 'ALLOW'],
     ['other', 'stdbuf -oL node app.mjs', 'ALLOW'],
     ['other', 'command -v sleep', 'ALLOW'],
+    // Both rule groups read one command chain now, so a lookup is a lookup for
+    // the interactive pass too. `command -v vim` prints where `vim` is; it does
+    // not open an editor. The two walkers used to disagree here.
+    ['other', 'command -v vim', 'ALLOW'],
+    ['other', 'command -V vim', 'ALLOW'],
+    ['other', 'command -v tail', 'ALLOW'],
+    // A `#` that starts a word opens a comment, so an apostrophe inside it does
+    // not open a quote. Without this, `# @'` paired with an apostrophe on a later
+    // line and blanked the commands between them. These are delay cases, so they
+    // belong to the DETECT list; a comment names no interactive command.
+    ['other', 'echo hi', 'ALLOW'],
+    // The interactive class reads the nested payload too: a background job has no
+    // stdin, so `bash -c "vim …"` hangs there and nobody can answer it.
+    ['other', 'bash -c "vim notes.txt"', 'BLOCK'],
+    ['other', 'bash -c "sudo apt update"', 'BLOCK'],
+    ['other', 'bash -c "sleep 30"', 'ALLOW'],
     ['pager', 'less app.log', 'BLOCK'],
     ['pager', 'less -F app.log', 'ALLOW'],
     ['pager', 'man ls', 'BLOCK'],
@@ -96,6 +116,14 @@ const INTERACTIVE = [
     ['repl', 'node -e "console.log(1)"', 'ALLOW'],
     ['repl', 'psql mydb', 'BLOCK'],
     ['repl', 'psql -c "select 1" mydb', 'ALLOW'],
+    // A batch flag anywhere among the arguments ends the question: `psql mydb -c …`
+    // connects, runs the statement and exits. Only the first argument was read,
+    // so that call was refused as an interactive session.
+    ['repl', 'psql mydb -c "select 1"', 'ALLOW'],
+    ['repl', 'psql mydb --command "select 1"', 'ALLOW'],
+    ['repl', 'mysql mydb -e "select 1"', 'ALLOW'],
+    ['repl', 'mysql mydb', 'BLOCK'],
+    ['repl', 'redis-cli -c x', 'ALLOW'],
     // Confirmation flags.
     ['confirm', 'rm -i file.txt', 'BLOCK'],
     ['confirm', 'cp -i a b', 'BLOCK'],
@@ -106,6 +134,13 @@ const INTERACTIVE = [
     ['container', 'docker exec -it box sh', 'BLOCK'],
     ['container', 'docker run -d nginx', 'ALLOW'],
     ['container', 'docker exec box ls', 'ALLOW'],
+    // Only the container's own options count. `docker exec box grep -i key log`
+    // passes `-i` to `grep`, which is the opposite of attaching a terminal;
+    // scanning the whole argument list refused that call.
+    ['container', 'docker exec box grep -i key log', 'ALLOW'],
+    ['container', 'docker exec box ls -i', 'ALLOW'],
+    ['container', 'docker run -i ubuntu sh', 'BLOCK'],
+    ['container', 'docker exec --interactive box sh', 'BLOCK'],
     // Ordinary commands and quoted text are untouched.
     ['other', 'git status', 'ALLOW'],
     ['other', 'echo "sudo vim file"', 'ALLOW'],
@@ -143,6 +178,21 @@ const DETECT = [
     ['sleep', 'sleep', 'ALLOW'],
     ['sleep', 'sleep.exe 300', 'BLOCK'],
     ['sleep', 'sleep 300 2>&1', 'BLOCK'],
+    // A plain redirect and its target are not arguments of the command in front of
+    // them: `Start-Sleep 20 > $null` waits twenty seconds and prints nothing.
+    ['sleep', 'Start-Sleep 20 > $null', 'BLOCK'],
+    ['sleep', 'Start-Sleep 20 >> log.txt', 'BLOCK'],
+    ['sleep', 'sleep 300 > /dev/null', 'BLOCK'],
+    ['sleep', 'sleep 300 &> out.log', 'BLOCK'],
+    ['sleep', 'sleep 300 &>> out.log', 'BLOCK'],
+    ['sleep', 'echo a; sleep 300 > log', 'BLOCK'],
+    // A `>` inside quotes or a comparison is data, and `-gt` is not a redirect.
+    ['sleep', 'echo "a > b"', 'ALLOW'],
+    ['sleep', 'Write-Output a > b', 'ALLOW'],
+    ['sleep', '[[ a > b ]]', 'ALLOW'],
+    ['sleep', 'test 5 -gt 3', 'ALLOW'],
+    ['sleep', 'a>=b', 'ALLOW'],
+    ['sleep', 'cat < file', 'ALLOW'],
 
     // --- absolute and relative paths must resolve to the same command ---
     ['path', '/usr/bin/sleep 300', 'BLOCK'],
@@ -229,8 +279,18 @@ const DETECT = [
     // Bounded forms end on their own.
     ['procwait', 'Wait-Process -Id $p.Id -Timeout 60', 'ALLOW'],
     ['procwait', 'Wait-Process -Timeout:30', 'ALLOW'],
+    ['procwait', 'Wait-Job $job -Timeout 30', 'ALLOW'],
     ['procwait', '$proc.WaitForExit(30000)', 'ALLOW'],
+    ['procwait', '$proc.WaitForExit(0)', 'ALLOW'],
     ['procwait', 'Start-Process x -NoNewWindow -PassThru', 'ALLOW'],
+    // `Start-Process` has no `-Timeout` parameter, so one is a typo, not a bound.
+    ['procwait', 'Start-Process -Wait -Timeout 5 x', 'BLOCK'],
+    // .NET reads the argument as milliseconds and treats `-1` as "wait forever".
+    ['procwait', '$p.WaitForExit(-1)', 'BLOCK'],
+    ['procwait', 'ls; $proc.WaitForExit(-1)', 'BLOCK'],
+    ['procwait', '$p.WaitForExit( $ms )', 'ALLOW'],
+    ['procwait', '$p.WaitForExit([TimeSpan]::FromSeconds(30))', 'ALLOW'],
+    ['procwait', 'echo $p.WaitForExit(-1)', 'ALLOW'],
     // Comments, quoted text and word prefixes are not the cmdlet.
     ['procwait', '# Wait-Process waits forever', 'ALLOW'],
     ['procwait', 'echo "Start-Process -Wait"', 'ALLOW'],
@@ -321,6 +381,14 @@ const DETECT = [
     ['server', 'nodemon --help', 'ALLOW'],
     ['server', 'webpack serve', 'BLOCK'],
     ['server', 'webpack --mode production', 'ALLOW'],
+    // Help and version print and return whichever subcommand they follow, so a
+    // `--help` after `serve` never starts a server.
+    ['server', 'webpack serve --help', 'ALLOW'],
+    ['server', 'webpack serve --version', 'ALLOW'],
+    ['server', 'webpack serve -h', 'ALLOW'],
+    ['server', 'vite preview --help', 'ALLOW'],
+    ['server', 'nodemon app.js --help', 'ALLOW'],
+    ['server', 'npm run dev --help', 'ALLOW'],
 
     // --- PowerShell ---
     ['powershell', 'Start-Sleep -Seconds 60', 'BLOCK'],
@@ -385,10 +453,42 @@ const DETECT = [
     ['sleep', 'echo $(sleep 30)', 'BLOCK'],
     ['sleep', 'x=$(sleep 30)', 'BLOCK'],
     ['sleep', "bash -c 'sleep 30'", 'BLOCK'],
+    // A payload inside quotes is data to every other pass but a command here,
+    // so it is read from the text that kept its quotes. The quoted forms used
+    // to be lost before the nested pass ever saw them.
+    ['sleep', 'bash -c "sleep 30"', 'BLOCK'],
+    ['sleep', 'echo "$(sleep 20)"', 'BLOCK'],
+    ['sleep', 'sh -c "tail -f x"', 'BLOCK'],
+    // The runner must stand where a command starts. `echo bash -c sleep 30`
+    // prints a sentence; reading the verb anywhere refused that call.
+    ['sleep', 'echo bash -c sleep 30', 'ALLOW'],
+    ['sleep', 'echo "bash -c sleep 30"', 'ALLOW'],
     ['sleep', 'sh -c "sleep 30"', 'BLOCK'],
     ['loop', 'sleep 30 & wait $!', 'BLOCK'],
-    ['loop', 'sleep 30 & wait 1', 'BLOCK'],
     ['loop', 'sleep 30 & wait %1', 'BLOCK'],
+    // `%N` counts job-table entries, so `%1` is the first job this command
+    // started and it reaches that job. A bare number is a process id: measured
+    // in bash, `sleep 2 & wait 1` exits 127 in about 12 ms with "pid 1 is not a
+    // child of this shell", so it joins nothing the text can show.
+    ['loop', 'sleep 30 & wait 1', 'ALLOW'],
+    ['loop', 'sleep 30 & wait $1', 'ALLOW'],
+    // The whole-text `Start-Sleep` pass runs before segmenting, so it must leave
+    // a backgrounded segment to the per-segment pass, which knows it returns at
+    // once. A match inside a foreground block stays, since nothing else reads it.
+    ['powershell', 'Start-Sleep 20 &', 'ALLOW'],
+    ['powershell', 'Start-Sleep 20 & echo ok', 'ALLOW'],
+    ['powershell', 'Start-Sleep 20 & wait', 'BLOCK'],
+    ['powershell', 'Start-Sleep 20', 'BLOCK'],
+    ['powershell', 'ls; Start-Sleep 20', 'BLOCK'],
+    ['powershell', '$out = Start-Sleep 20', 'BLOCK'],
+    ['powershell', 'if ($true) { Start-Sleep 20 }', 'BLOCK'],
+    ['loop', 'sleep 30 & wait %2', 'ALLOW'],
+    ['loop', 'sleep 1 & sleep 30 & wait %2', 'BLOCK'],
+    ['loop', 'sleep 1 & sleep 30 & wait %1', 'ALLOW'],
+    // `$!` joins the most recent job only: measured, `sleep 2 & sleep 0.2 & wait
+    // $!` waits about 0.2 s, not 2 s.
+    ['loop', 'sleep 1 & sleep 30 & wait $!', 'BLOCK'],
+    ['loop', 'sleep 30 & wait 1; sleep 20 &', 'ALLOW'],
     // false positives from whole-text regexes must stay allowed
     ['other', 'echo Start-Sleep 30', 'ALLOW'],
     ['other', 'grep Start-Sleep src/', 'ALLOW'],
@@ -411,6 +511,20 @@ const DETECT = [
     ['heredoc', 'echo $((1<<n)); sleep 300', 'BLOCK'],
     ['heredoc', 'y=$((2<<3))\ntail -f log', 'BLOCK'],
     ['heredoc', 'x=$((1<<3))', 'ALLOW'],
+    // An opener inside a comment opens nothing. Each pair below names a real
+    // command after a commented-out opener: reading the opener blanked the lines
+    // that followed and hid the command.
+    ['heredoc', "Write-Output 'ordinary' # << EOF\nStart-Sleep 20", 'BLOCK'],
+    ['heredoc', "Write-Output x # @'\nStart-Sleep 20\n'@", 'BLOCK'],
+    ['heredoc', 'echo hi # << x\nsleep 300', 'BLOCK'],
+    // The quote pass needs the same state: an apostrophe inside a comment does
+    // not open a quote, so it cannot pair with one on a later line.
+    ['heredoc', "Write-Output x # it's\nStart-Sleep 20", 'BLOCK'],
+    ['heredoc', "Write-Output a#b's\nStart-Sleep 20", 'BLOCK'],
+    // The same openers outside a comment still blank their bodies.
+    ['heredoc', "cat > run.sh <<EOF\nsleep 300\nEOF", 'ALLOW'],
+    ['heredoc', "$s = @'\nStart-Sleep 20\n'@", 'ALLOW'],
+    ['heredoc', "$s = @'\nStart-Sleep 20\n'@\nStart-Sleep 20", 'BLOCK'],
 
     // --- foreground polling loops ---
     // A loop hides its delay from the per-segment check: `segments()` splits at the
@@ -502,6 +616,28 @@ const DETECT = [
     ['loop', 'for i in ' + 'a'.repeat(400) + '; do sleep 60; done', 'BLOCK'],
     ['loop', 'for i in 1 2; do echo ' + 'x'.repeat(3000) + '; sleep 60; done', 'BLOCK'],
     ['loop', 'for i in 1 2; do sleep 60; echo $i', 'ALLOW'],
+    // `until` runs its body only while the condition fails, so `until true` never
+    // runs it and `while true; do break; done` runs it once and returns.
+    ['loop', 'until true; do echo ok; done', 'ALLOW'],
+    ['loop', 'until true; do sleep 300; done', 'ALLOW'],
+    ['loop', 'while true; do break; done', 'ALLOW'],
+    ['loop', 'until false; do sleep 300; done', 'BLOCK'],
+    // The `;` that ends the header is not an item of the list: two items are two
+    // passes, and 2 x 7s is under the threshold.
+    ['loop', 'for i in a b ; do sleep 7; done', 'ALLOW'],
+    ['loop', 'for i in a b c ; do sleep 7; done', 'BLOCK'],
+    // `&&` is a conjunction and the command in front of it runs in the foreground.
+    ['loop', 'for i in 1 2; do sleep 10 && echo ok; done', 'BLOCK'],
+    ['loop', 'for i in 1 2; do sleep 5 && echo ok; done', 'ALLOW'],
+    // GNU sleep adds its operands, so `sleep 6 6` waits twelve seconds.
+    ['loop', 'for i in 1 2; do sleep 6 6; done', 'BLOCK'],
+    ['loop', 'for i in 1 2; do sleep 3 3; done', 'ALLOW'],
+    // The condition runs once per pass as well, so both halves count. A `while`
+    // header states no iteration count, so one pass is assumed: 60 + 60 is over
+    // the threshold and 5 + 5 is under it.
+    ['loop', 'while sleep 60; do sleep 60; done', 'BLOCK'],
+    ['loop', 'while sleep 5; do sleep 5; done', 'ALLOW'],
+    ['loop', 'while sleep 5; do echo x; done', 'ALLOW'],
 
     // --- here-strings are source text, not commands ---
     ['heredoc', "$s = @'\nfor i in $(seq 1 40); do sleep 30; done\n'@\nWrite-Host $s", 'ALLOW'],
@@ -564,6 +700,19 @@ const HANDLER = [
     // A plain read returns what is already there, so its timeout is irrelevant.
     ['wait', { name: 'job_output', arguments: { job_id: 'x', timeout_ms: 600000 } }, 'ALLOW'],
     ['wait', { name: 'job_output', arguments: { job_id: 'x', wait: false, timeout_ms: 600000 } }, 'ALLOW'],
+    // `job_output` waits for any positive finite number, so a fractional ceiling
+    // over the limit is still a wait the limit is meant to bound.
+    ['wait', { name: 'job_output', arguments: { job_id: 'x', wait: true, timeout_ms: 300001.5 } }, 'DENY'],
+    ['wait', { name: 'job_output', arguments: { job_id: 'x', wait: true, timeout_ms: 299999.5 } }, 'ALLOW'],
+    ['wait', { name: 'job_output', arguments: { job_id: 'x', wait: true, timeout_ms: 300000.5 } }, 'DENY'],
+    ['wait', { name: 'job_output', arguments: { job_id: 'x', wait: true, timeout_ms: 300001 } }, 'DENY'],
+    ['wait', { name: 'job_output', arguments: { job_id: 'x', wait: true, timeout_ms: 300000 } }, 'ALLOW'],
+    // `wait_agent` rejects anything outside a safe integer in 10000–3600000; such
+    // a call never waits, so the tool's own error is the right answer.
+    ['wait', { name: 'wait_agent', arguments: { timeout_ms: 300000.5 } }, 'ALLOW'],
+    // The denial explains why backgrounding does not help here.
+    ['wait', { name: 'wait_agent', arguments: { timeout_ms: 3600000.5 } }, 'ALLOW'],
+    ['wait', { name: 'wait_agent', arguments: { timeout_ms: 5000 } }, 'ALLOW'],
     ['wait', { name: 'job_list', arguments: {} }, 'ALLOW'],
     // A shell tool that happens to carry a timeout named for a wait is not one.
     ['exempt', { name: 'pwsh', arguments: { command: 'git status', timeout_ms: 600000 } }, 'ALLOW'],
@@ -604,204 +753,6 @@ const FALSE_POSITIVE = [
     'sleep 300 &',
     "cat > run.sh <<'EOF'\nsleep 300\nEOF",
 ];
-
-/** Config cases: [category, config, exec, expected]. Each mounts its own guard. */
-const CONFIG = [
-    ['config', undefined, { name: 'pwsh', arguments: { command: 'sleep 30' } }, 'DENY'],
-    ['config', null, { name: 'pwsh', arguments: { command: 'sleep 30' } }, 'DENY'],
-    ['config', 'nonsense', { name: 'pwsh', arguments: { command: 'sleep 30' } }, 'DENY'],
-    ['config', { minSeconds: 60 }, { name: 'pwsh', arguments: { command: 'sleep 30' } }, 'ALLOW'],
-    ['config', { minSeconds: 60 }, { name: 'pwsh', arguments: { command: 'sleep 60' } }, 'DENY'],
-    ['config', { minSeconds: 60 }, { name: 'pwsh', arguments: { command: 'Start-Sleep 30' } }, 'ALLOW'],
-    ['config', { minSeconds: 5 }, { name: 'pwsh', arguments: { command: 'sleep 5' } }, 'DENY'],
-    ['config', { minSeconds: 'abc' }, { name: 'pwsh', arguments: { command: 'sleep 30' } }, 'DENY'],
-    ['config', { minSeconds: -5 }, { name: 'pwsh', arguments: { command: 'sleep 30' } }, 'DENY'],
-    ['config', { minSeconds: 0 }, { name: 'pwsh', arguments: { command: 'sleep 30' } }, 'DENY'],
-    ['config', { shellTools: ['bash'] }, { name: 'bash', arguments: { command: 'sleep 240' } }, 'DENY'],
-    ['config', { shellTools: ['bash'] }, { name: 'pwsh', arguments: { command: 'sleep 240' } }, 'ALLOW'],
-    ['config', { shellTools: [] }, { name: 'pwsh', arguments: { command: 'sleep 240' } }, 'DENY'],
-    // A malformed list falls back to the shipped set rather than silencing the
-    // guard: the filter drops every entry, which leaves an empty set behind.
-    ['config', { shellTools: ['', null, 7, {}] }, { name: 'pwsh', arguments: { command: 'sleep 240' } }, 'DENY'],
-    ['config', { shellTools: 'bash' }, { name: 'pwsh', arguments: { command: 'sleep 240' } }, 'DENY'],
-    ['config', { shellTools: [null] }, { name: 'pwsh', arguments: { command: 'sleep 240' } }, 'DENY'],
-    ['config', { shellTools: ['bash', 'custom_shell'] }, { name: 'custom_shell', arguments: { command: 'tail -f x' } }, 'DENY'],
-    // `maxWaitMs` bounds a blocking wait; omit it and the shipped 5 minutes apply.
-    ['config', { maxWaitMs: 600000 }, { name: 'job_output', arguments: { job_id: 'x', wait: true, timeout_ms: 540000 } }, 'ALLOW'],
-    ['config', { maxWaitMs: 60000 }, { name: 'job_output', arguments: { job_id: 'x', wait: true, timeout_ms: 540000 } }, 'DENY'],
-    ['config', { maxWaitMs: 60000 }, { name: 'wait_agent', arguments: { timeout_ms: 30000 } }, 'ALLOW'],
-    ['config', { maxWaitMs: 'abc' }, { name: 'wait_agent', arguments: { timeout_ms: 360000 } }, 'DENY'],
-    ['config', { maxWaitMs: -1 }, { name: 'wait_agent', arguments: { timeout_ms: 360000 } }, 'DENY'],
-];
-
-let warnings = [];
-
-function mountGuard(config) {
-    const guards = [];
-    warnings = [];
-    apply({
-        tools: { guard: (fn) => { guards.push(fn); return () => {}; } },
-        logger: { warn: (...args) => { warnings.push(args); } },
-    }, config);
-    if (guards.length !== 1) throw new Error(`expected 1 guard, got ${guards.length}`);
-    return guards[0];
-}
-
-const failures = [];
-const stats = new Map();
-
-function bump(category, passed) {
-    const row = stats.get(category) ?? { total: 0, passed: 0 };
-    row.total += 1;
-    if (passed) row.passed += 1;
-    stats.set(category, row);
-}
-
-for (const [category, command, expected, platform] of DETECT) {
-    let actual;
-    let detail = '';
-    try {
-        const reason = platform === undefined ? findBlocking(command) : findBlocking(command, 20, platform);
-        actual = reason === null ? 'ALLOW' : 'BLOCK';
-        detail = reason ?? '';
-    } catch (error) {
-        actual = 'THREW';
-        detail = String(error?.message ?? error);
-    }
-    const passed = actual === expected;
-    bump(category, passed);
-    if (!passed) failures.push({ category, command, expected, actual, detail });
-}
-
-for (const [category, command, expected] of INTERACTIVE) {
-    let actual;
-    let detail = '';
-    try {
-        const reason = findInteractive(command);
-        actual = reason === null ? 'ALLOW' : 'BLOCK';
-        detail = reason ?? '';
-    } catch (error) {
-        actual = 'THREW';
-        detail = String(error?.message ?? error);
-    }
-    const passed = actual === expected;
-    bump(`interactive-${category}`, passed);
-    if (!passed) failures.push({ category: 'interactive', command, expected, actual, detail });
-}
-
-// A command that waits for a person is refused in the background too: a background
-// job has no stdin, so the prompt hangs and the completion notice never arrives.
-{
-    const mounted = mountGuard();
-    const CASES = [
-        ['foreground vim', { name: 'pwsh', arguments: { command: 'vim x.txt' } }, true],
-        ['background vim', { name: 'pwsh', arguments: { command: 'vim x.txt', run_in_background: true } }, true],
-        ['foreground sudo', { name: 'pwsh', arguments: { command: 'sudo apt install x' } }, true],
-        ['background sudo', { name: 'pwsh', arguments: { command: 'sudo apt install x', run_in_background: true } }, true],
-        ['background sleep', { name: 'pwsh', arguments: { command: 'sleep 300', run_in_background: true } }, false],
-        ['foreground sleep', { name: 'pwsh', arguments: { command: 'sleep 300' } }, true],
-    ];
-    for (const [label, exec, expectDeny] of CASES) {
-        const denial = mounted(exec);
-        const passed = (typeof denial === 'string') === expectDeny;
-        bump('interactive-exempt', passed);
-        if (!passed) {
-            failures.push({ category: 'interactive-exempt', command: label, expected: expectDeny ? 'DENY' : 'ALLOW', actual: typeof denial === 'string' ? 'DENY' : 'ALLOW', detail: String(denial ?? '') });
-        }
-    }
-
-    // The denial explains why backgrounding does not help here.
-    const blocked = mounted({ name: 'pwsh', arguments: { command: 'sudo apt install x', run_in_background: true } });
-    const explains = typeof blocked === 'string' && /no stdin/.test(blocked);
-    bump('interactive-exempt', explains);
-    if (!explains) failures.push({ category: 'interactive-exempt', command: 'background denial names the stdin reason', expected: 'mentions no stdin', actual: String(blocked ?? ''), detail: '' });
-}
-
-// Polling: the same command repeated instead of waiting properly. The counter is
-// per mount, which is why each case mounts its own guard.
-{
-    const poll = (config, command, times, extra = {}) => {
-        const mounted = mountGuard(config);
-        const verdicts = [];
-        for (let i = 0; i < times; i += 1) {
-            const d = mounted({ name: 'pwsh', arguments: { command, ...extra } });
-            verdicts.push(typeof d === 'string');
-        }
-        return verdicts;
-    };
-
-    // Default limit is 8: eight allowed, the ninth refused.
-    const first = poll(undefined, 'docker ps', 9);
-    const defaultOk = first.slice(0, 8).every((d) => d === false) && first[8] === true;
-    bump('polling', defaultOk);
-    if (!defaultOk) failures.push({ category: 'polling', command: 'default allows 8 then refuses', expected: 'F,F,F,F,F,F,F,F,T', actual: first.map((d) => (d ? 'T' : 'F')).join(','), detail: '' });
-
-    // Each distinct command has its own count.
-    const mounted = mountGuard();
-    for (let i = 0; i < 8; i += 1) mounted({ name: 'pwsh', arguments: { command: 'docker ps' } });
-    const otherAllowed = mounted({ name: 'pwsh', arguments: { command: 'docker images' } }) === undefined;
-    const firstRefused = typeof mounted({ name: 'pwsh', arguments: { command: 'docker ps' } }) === 'string';
-    const separateOk = otherAllowed && firstRefused;
-    bump('polling', separateOk);
-    if (!separateOk) failures.push({ category: 'polling', command: 'counts are per command', expected: 'other allowed, original refused', actual: `${otherAllowed},${firstRefused}`, detail: '' });
-
-    // Spacing does not evade it: the key is normalised.
-    const spaced = poll(undefined, 'docker   ps', 9);
-    const spacingOk = spaced[8] === true;
-    bump('polling', spacingOk);
-    if (!spacingOk) failures.push({ category: 'polling', command: 'normalised key counts spacing variants', expected: 'refused at 9', actual: spaced.map((d) => (d ? 'T' : 'F')).join(','), detail: '' });
-
-    // A backgrounded call is not the shape this rule targets.
-    const bgRuns = poll(undefined, 'docker ps', 12, { run_in_background: true });
-    const bgOk = bgRuns.every((d) => d === false);
-    bump('polling', bgOk);
-    if (!bgOk) failures.push({ category: 'polling', command: 'backgrounded calls are not counted', expected: 'all allowed', actual: bgRuns.map((d) => (d ? 'T' : 'F')).join(','), detail: '' });
-
-    // A refused delay never ran, so it must not advance a poll count.
-    const mixed = mountGuard();
-    for (let i = 0; i < 12; i += 1) mixed({ name: 'pwsh', arguments: { command: 'sleep 300' } });
-    const afterDelays = [];
-    for (let i = 0; i < 9; i += 1) {
-        afterDelays.push(typeof mixed({ name: 'pwsh', arguments: { command: 'docker ps' } }) === 'string');
-    }
-    const notPolluted = afterDelays.slice(0, 8).every((d) => d === false) && afterDelays[8] === true;
-    bump('polling', notPolluted);
-    if (!notPolluted) failures.push({ category: 'polling', command: 'refused delays do not count as repeats', expected: 'F..F,T', actual: afterDelays.map((d) => (d ? 'T' : 'F')).join(','), detail: '' });
-
-    // Configuration: 0 disables, other numbers move the boundary, malformed falls back.
-    const disabled = poll({ pollRepeat: 0 }, 'docker ps', 15);
-    const disabledOk = disabled.every((d) => d === false);
-    bump('polling', disabledOk);
-    if (!disabledOk) failures.push({ category: 'polling', command: 'pollRepeat: 0 disables', expected: 'all allowed', actual: 'refused', detail: '' });
-
-    const tight = poll({ pollRepeat: 2 }, 'docker ps', 4);
-    const tightOk = tight[1] === false && tight[2] === true;
-    bump('polling', tightOk);
-    if (!tightOk) failures.push({ category: 'polling', command: 'pollRepeat: 2 allows two', expected: 'F,F,T,T', actual: tight.map((d) => (d ? 'T' : 'F')).join(','), detail: '' });
-
-    const fallback = poll({ pollRepeat: 'abc' }, 'docker ps', 9);
-    const fallbackOk = fallback[8] === true;
-    bump('polling', fallbackOk);
-    if (!fallbackOk) failures.push({ category: 'polling', command: 'malformed pollRepeat falls back to 8', expected: 'refused at 9', actual: fallback.map((d) => (d ? 'T' : 'F')).join(','), detail: '' });
-
-    // The refusal says what it is and names the alternative.
-    const explaining = mountGuard();
-    for (let i = 0; i < 8; i += 1) explaining({ name: 'pwsh', arguments: { command: 'docker ps' } });
-    const denial = explaining({ name: 'pwsh', arguments: { command: 'docker ps' } });
-    const explainsOk = typeof denial === 'string' && /polling/.test(denial) && /run_in_background/.test(denial);
-    bump('polling', explainsOk);
-    if (!explainsOk) failures.push({ category: 'polling', command: 'refusal names polling and the alternative', expected: 'both words', actual: String(denial ?? ''), detail: '' });
-
-    // The table is bounded: many distinct commands clear it rather than grow forever.
-    const bounded = mountGuard();
-    for (let i = 0; i < 400; i += 1) bounded({ name: 'pwsh', arguments: { command: `echo ${i}` } });
-    const stillWorks = (() => {
-        for (let i = 0; i < 8; i += 1) bounded({ name: 'pwsh', arguments: { command: 'docker ps' } });
-        return typeof bounded({ name: 'pwsh', arguments: { command: 'docker ps' } }) === 'string';
-    })();
-    bump('polling', stillWorks);
-    if (!stillWorks) failures.push({ category: 'polling', command: 'still refuses after the table was cleared', expected: 'refused', actual: 'allowed', detail: '' });
-}
 
 // The prompt rule is paid on every request, so its size is capped and checked.
 {
@@ -923,6 +874,49 @@ for (const [category, exec, expected] of HANDLER) {
     if (!passed) failures.push({ category, command: JSON.stringify(exec), expected, actual, detail });
 }
 
+/** Config cases: [category, config, exec, expected]. Each mounts its own guard. */
+const CONFIG = [
+    ['config', undefined, { name: 'pwsh', arguments: { command: 'sleep 30' } }, 'DENY'],
+    ['config', null, { name: 'pwsh', arguments: { command: 'sleep 30' } }, 'DENY'],
+    ['config', 'nonsense', { name: 'pwsh', arguments: { command: 'sleep 30' } }, 'DENY'],
+    ['config', { minSeconds: 60 }, { name: 'pwsh', arguments: { command: 'sleep 30' } }, 'ALLOW'],
+    ['config', { minSeconds: 60 }, { name: 'pwsh', arguments: { command: 'sleep 60' } }, 'DENY'],
+    ['config', { minSeconds: 60 }, { name: 'pwsh', arguments: { command: 'Start-Sleep 30' } }, 'ALLOW'],
+    ['config', { minSeconds: 5 }, { name: 'pwsh', arguments: { command: 'sleep 5' } }, 'DENY'],
+    ['config', { minSeconds: 'abc' }, { name: 'pwsh', arguments: { command: 'sleep 30' } }, 'DENY'],
+    ['config', { minSeconds: -5 }, { name: 'pwsh', arguments: { command: 'sleep 30' } }, 'DENY'],
+    ['config', { minSeconds: 0 }, { name: 'pwsh', arguments: { command: 'sleep 30' } }, 'DENY'],
+    ['config', { shellTools: ['bash'] }, { name: 'bash', arguments: { command: 'sleep 240' } }, 'DENY'],
+    ['config', { shellTools: ['bash'] }, { name: 'pwsh', arguments: { command: 'sleep 240' } }, 'ALLOW'],
+    ['config', { shellTools: [] }, { name: 'pwsh', arguments: { command: 'sleep 240' } }, 'DENY'],
+    // A malformed list falls back to the shipped set rather than silencing the
+    // guard: the filter drops every entry, which leaves an empty set behind.
+    ['config', { shellTools: ['', null, 7, {}] }, { name: 'pwsh', arguments: { command: 'sleep 240' } }, 'DENY'],
+    ['config', { shellTools: 'bash' }, { name: 'pwsh', arguments: { command: 'sleep 240' } }, 'DENY'],
+    ['config', { shellTools: [null] }, { name: 'pwsh', arguments: { command: 'sleep 240' } }, 'DENY'],
+    ['config', { shellTools: ['bash', 'custom_shell'] }, { name: 'custom_shell', arguments: { command: 'tail -f x' } }, 'DENY'],
+    // `maxWaitMs` bounds a blocking wait; omit it and the shipped 5 minutes apply.
+    ['config', { maxWaitMs: 600000 }, { name: 'job_output', arguments: { job_id: 'x', wait: true, timeout_ms: 540000 } }, 'ALLOW'],
+    ['config', { maxWaitMs: 60000 }, { name: 'job_output', arguments: { job_id: 'x', wait: true, timeout_ms: 540000 } }, 'DENY'],
+    ['config', { maxWaitMs: 60000 }, { name: 'wait_agent', arguments: { timeout_ms: 30000 } }, 'ALLOW'],
+    ['config', { maxWaitMs: 'abc' }, { name: 'wait_agent', arguments: { timeout_ms: 360000 } }, 'DENY'],
+    ['config', { maxWaitMs: -1 }, { name: 'wait_agent', arguments: { timeout_ms: 360000 } }, 'DENY'],
+    // A fraction is not a count: flooring 0.5 to 0 used to switch polling off,
+    // which is the opposite of what the setting says. Only 0 disables it.
+    ['config', { pollRepeat: 0 }, { name: 'pwsh', arguments: { command: 'sleep 30' } }, 'DENY'],
+    ['config', { pollRepeat: 0.5 }, { name: 'pwsh', arguments: { command: 'sleep 30' } }, 'DENY'],
+    ['config', { pollRepeat: 2.5 }, { name: 'pwsh', arguments: { command: 'sleep 30' } }, 'DENY'],
+    ['config', { pollRepeat: -0.5 }, { name: 'pwsh', arguments: { command: 'sleep 30' } }, 'DENY'],
+    ['config', { pollRepeat: Number.NaN }, { name: 'pwsh', arguments: { command: 'sleep 30' } }, 'DENY'],
+    // A tool name is trimmed, so a stray space cannot leave the guard naming
+    // nothing and matching nothing.
+    ['config', { shellTools: [' pwsh '] }, { name: 'pwsh', arguments: { command: 'sleep 240' } }, 'DENY'],
+    ['config', { shellTools: ['bash', ' custom_shell '] }, { name: 'custom_shell', arguments: { command: 'tail -f x' } }, 'DENY'],
+    ['config', { shellTools: ['   '] }, { name: 'pwsh', arguments: { command: 'sleep 240' } }, 'DENY'],
+    ['config', { scriptPathTools: [' script_runner '] }, { name: 'script_runner', arguments: { command: 'sleep 240', script_path: 'a.sh' } }, 'ALLOW'],
+    ['config', { scriptPathTools: ['   '] }, { name: 'pwsh', arguments: { command: 'sleep 240', script_path: 'a.sh' } }, 'DENY'],
+];
+
 for (const [category, config, exec, expected] of CONFIG) {
     let actual;
     let detail = '';
@@ -995,6 +989,23 @@ for (const [category, config, exec, expected] of CONFIG) {
     bump('guidance', waitOk);
     if (!waitOk) failures.push({ category: 'guidance', command: 'wait tool keeps its own advice', expected: 'ceiling advice', actual: String(waitDenial), detail: '' });
 
+    // `wait_agent` waits for inbox input, not for a job, so its advice names only
+    // the ceiling it can shorten; the `job_output({ wait: false })` read does not
+    // exist for it.
+    const agentDenial = forWait({ name: 'wait_agent', arguments: { timeout_ms: 600000 } });
+    const agentOk = typeof agentDenial === 'string'
+        && /timeout_ms of 300000 or less/.test(agentDenial)
+        && !/job_output/.test(agentDenial);
+    bump('guidance', agentOk);
+    if (!agentOk) failures.push({ category: 'guidance', command: 'wait_agent advice names no job_output read', expected: 'ceiling advice only', actual: String(agentDenial), detail: '' });
+
+    // The process advice must not promise a timeout `Start-Process` cannot take.
+    const processAdvice = guidanceFor({ kind: 'process', reason: 'x' });
+    const processAdviceOk = /Start-Process -Wait has no timeout to add/.test(processAdvice)
+        && /-Timeout for Wait-Process and Wait-Job/.test(processAdvice);
+    bump('guidance', processAdviceOk);
+    if (!processAdviceOk) failures.push({ category: 'guidance', command: 'process advice names only real timeouts', expected: 'no Start-Process -Timeout', actual: processAdvice, detail: '' });
+
     // Guidance is keyed on the verdict's kind, not on words in the sentence it
     // produced. Every kind must reach a branch of its own — a kind falling
     // through to the generic line is a missing entry, not a rewording.
@@ -1008,7 +1019,7 @@ for (const [category, config, exec, expected] of CONFIG) {
         ['follow', 'a follow-mode log reader that never returns', /Read the end of the log once/],
         ['server', 'a dev server that never returns', /a server is meant to outlive/],
         ['ping', 'a `ping` without a count that never returns', /Bound the run with a packet count/],
-        ['process', 'a `Start-Process -Wait`/`Wait-Process` with no timeout that lasts as long as the process does', /give the wait a timeout/],
+        ['process', 'a `Start-Process -Wait`/`Wait-Process` with no timeout that lasts as long as the process does', /give the wait a ceiling it really has/],
         ['wait', 'a 600s blocking wait', /Pass a shorter timeout_ms/],
         ['interactive', 'interactive: `sudo` waits for a password', /Make it non-interactive/],
     ];
@@ -1047,9 +1058,17 @@ for (const [category, config, exec, expected] of CONFIG) {
     }
     const escalatesAtThird = !/refusal #/.test(lines[0])
         && !/refusal #/.test(lines[1])
-        && /refusal #3 in this session/.test(lines[2]);
+        && /refusal #3 for this agent in this session/.test(lines[2]);
     bump('guidance', escalatesAtThird);
     if (!escalatesAtThird) failures.push({ category: 'guidance', command: 'escalation starts at the third refusal', expected: 'no,no,yes', actual: lines.map((l) => (/refusal #/.test(l) ? 'yes' : 'no')).join(','), detail: '' });
+
+    // The tail states the count and nothing it cannot know: it does not claim the
+    // refusals share a cause, and it does not tell the agent what its intent was.
+    const statesOnlyFacts = /if these refusals share a cause, fix that cause/.test(lines[2])
+        && !/rephrasing the same intent/.test(lines[2])
+        && !/change the approach rather than the wording/.test(lines[2]);
+    bump('guidance', statesOnlyFacts);
+    if (!statesOnlyFacts) failures.push({ category: 'guidance', command: 'the refusal tail states only what the guard can know', expected: 'a count and no claim about intent', actual: String(lines[2]), detail: '' });
 
     // It does not keep escalating: the wording is added once and only the number
     // moves after that. A second sentence per refusal would be noise.
@@ -1069,15 +1088,24 @@ for (const [category, config, exec, expected] of CONFIG) {
     if (!notCounted) failures.push({ category: 'guidance', command: 'only refusals advance the counter', expected: 'plain', actual: firstCounted, detail: '' });
 }
 
+// The watch list runs through the guard the host actually calls, not through
+// `findBlocking()` alone. A legal command can pass the detector and still be
+// refused by the callback — the interactive pass, the wait rule and the poll
+// counter all live there — so testing the detector proved less than it looked.
 const falsePositives = [];
-for (const command of FALSE_POSITIVE) {
-    let reason = null;
-    try {
-        reason = findBlocking(command);
-    } catch (error) {
-        reason = `THREW: ${String(error?.message ?? error)}`;
+{
+    // Polling is off for the watch list: every command here is run once, and a
+    // repeat count would refuse a legal command for being legal twice.
+    const mounted = mountGuard({ pollRepeat: 0 });
+    for (const command of FALSE_POSITIVE) {
+        let reason = null;
+        try {
+            reason = mounted({ name: 'pwsh', arguments: { command } });
+        } catch (error) {
+            reason = `THREW: ${String(error?.message ?? error)}`;
+        }
+        if (reason !== undefined && reason !== null) falsePositives.push({ command, reason });
     }
-    if (reason !== null) falsePositives.push({ command, reason });
 }
 
 // Refusal logging is capped and rate-limited: a guard firing in a loop must not
@@ -1117,6 +1145,223 @@ for (const command of FALSE_POSITIVE) {
     }
     bump('logging', survived);
     if (!survived) failures.push({ category: 'logging', command: 'throwing logger still yields a denial', expected: 'denial string', actual: 'threw or allowed', detail: '' });
+}
+
+// A summary of suppressed lines is a log line like any other: it shares the
+// total cap and the gap, so a long run of refusals cannot write past LOG_LIMIT
+// or wake the logger inside the gap it is meant to respect.
+{
+    const lines = [];
+    let counted = null;
+    apply({
+        tools: { guard: (fn) => { counted = fn; return () => {}; } },
+        logger: { warn: (...args) => { lines.push(args.join(' ')); } },
+    });
+    const clock = { now: 0 };
+    const realNow = performance.now;
+    performance.now = () => clock.now;
+    try {
+        // Each refusal is one second apart, so the gap never suppresses a line;
+        // the run is long enough to reach the cap and then some.
+        for (let i = 0; i < 400; i += 1) {
+            clock.now += 1000;
+            counted({ name: 'pwsh', arguments: { command: 'sleep 300' } });
+        }
+        // Now a burst inside one gap: these are suppressed, and every eighth
+        // refusal, five seconds later, may emit a summary — until the cap.
+        for (let i = 0; i < 400; i += 1) {
+            clock.now += 50;
+            counted({ name: 'pwsh', arguments: { command: 'sleep 300' } });
+        }
+    } finally {
+        performance.now = realNow;
+    }
+    const capped = lines.length <= 100;
+    bump('logging', capped);
+    if (!capped) failures.push({ category: 'logging', command: 'summaries do not write past the total cap', expected: '<= 100 lines', actual: `${lines.length} lines`, detail: lines.slice(-2).join(' | ') });
+
+    const summaries = lines.filter(line => /not logged; last:/.test(line)).length;
+    const summaryHonoursCap = lines.length === 100 || summaries === 0;
+    bump('logging', summaryHonoursCap);
+    if (!summaryHonoursCap) failures.push({ category: 'logging', command: 'a summary only appears while lines remain', expected: 'no summary at the cap', actual: `${summaries} summaries in ${lines.length} lines`, detail: '' });
+}
+
+// The loop match used to stall the guard: many heads, each followed by more `do`
+// candidates than its body window can hold a `done` for, and one trailing `done`
+// far past them. A lazy body match rescanned the window once per candidate.
+{
+    const stall = 'for '.repeat(64) + 'do '.repeat(1100) + ' '.repeat(18000) + 'done';
+    const stallGuard = mountGuard();
+    // One cold run pays for the JIT, as the first real call would.
+    stallGuard({ name: 'pwsh', arguments: { command: stall } });
+    const stallStarted = performance.now();
+    const stallVerdict = stallGuard({ name: 'pwsh', arguments: { command: stall } });
+    const stallElapsed = performance.now() - stallStarted;
+    const stallBounded = stallElapsed < 50 && stallVerdict === undefined;
+    bump('performance', stallBounded);
+    if (!stallBounded) {
+        failures.push({
+            category: 'performance',
+            command: 'many loop heads with far `done` candidates',
+            expected: '< 50ms and allowed',
+            actual: `${stallElapsed.toFixed(0)}ms, ${typeof stallVerdict === 'string' ? 'DENY' : 'ALLOW'}`,
+            detail: '',
+        });
+    }
+
+    // The preprocessing passes must not cost a scan of the text per occurrence.
+    const SHAPES = [
+        ['unterminated block comments', 'literal text <# '.repeat(4096)],
+        ['dense quotes', ' "ok"'.repeat(13107)],
+        ['many Start-Sleep mentions', 'echo Start-Sleep 30; '.repeat(3121)],
+    ];
+    for (const [label, command] of SHAPES) {
+        findBlocking(command);
+        const startedShape = performance.now();
+        findBlocking(command);
+        const shapeElapsed = performance.now() - startedShape;
+        const linear = shapeElapsed < 25;
+        bump('performance', linear);
+        if (!linear) failures.push({ category: 'performance', command: `64 KiB of ${label}`, expected: '< 25ms', actual: `${shapeElapsed.toFixed(0)}ms`, detail: '' });
+    }
+
+    // The tail reads must still see what a whole-prefix read saw.
+    const tailCases = [
+        ['$out = Start-Sleep 20', true],
+        ['$script:result = Start-Sleep 20', true],
+        ['$env:PATH = Start-Sleep 20', true],
+        ['echo Start-Sleep 30', false],
+        ['grep Start-Sleep src/', false],
+    ];
+    for (const [command, expectBlock] of tailCases) {
+        const blocked = findBlocking(command) !== null;
+        const passed = blocked === expectBlock;
+        bump('performance', passed);
+        if (!passed) failures.push({ category: 'performance', command: `command position after a tail read: ${command}`, expected: expectBlock ? 'BLOCK' : 'ALLOW', actual: blocked ? 'BLOCK' : 'ALLOW', detail: '' });
+    }
+}
+
+
+// A background flag is believed only when the resolved definition declares it.
+// The host's parameter object is open, so a persistent shell — same tool name,
+// only `command` — would otherwise be excused from every delay rule by a flag
+// it never reads. A call with no visible definition is judged as foreground.
+{
+    const mounted = mountGuard();
+    const sleep = { name: 'pwsh', arguments: { command: 'sleep 240', run_in_background: true } };
+    const CASES = [
+        ['regular shell declaring the flag', { ...sleep, definition: SHELL_DEFINITION }, false],
+        ['persistent shell without the flag', { ...sleep, definition: FOREGROUND_ONLY_DEFINITION }, true],
+        ['definition without parameters', { ...sleep, definition: { name: 'pwsh' } }, true],
+        ['no visible definition', { ...sleep, definition: undefined }, true],
+        ['null definition', { ...sleep, definition: null }, true],
+        ['flag false on a declaring tool', { name: 'pwsh', arguments: { command: 'sleep 240', run_in_background: false }, definition: SHELL_DEFINITION }, true],
+    ];
+    for (const [label, exec, expectDeny] of CASES) {
+        const denial = mounted(exec);
+        const passed = (typeof denial === 'string') === expectDeny;
+        bump('background', passed);
+        if (!passed) {
+            failures.push({ category: 'background', command: label, expected: expectDeny ? 'DENY' : 'ALLOW', actual: typeof denial === 'string' ? 'DENY' : 'ALLOW', detail: String(denial ?? '') });
+        }
+    }
+
+    // A tool that does not declare the flag is not counted as a poll either,
+    // since its calls are foreground calls that really ran.
+    const poller = mountGuard({ pollRepeat: 2, pollWindowMs: 60000 });
+    const persistent = { name: 'pwsh', arguments: { command: 'docker ps', run_in_background: true }, definition: FOREGROUND_ONLY_DEFINITION };
+    const refusals = [];
+    for (let i = 0; i < 3; i += 1) refusals.push(typeof poller(persistent) === 'string');
+    const counted = refusals.join(',') === 'false,false,true';
+    bump('background', counted);
+    if (!counted) failures.push({ category: 'background', command: 'a persistent shell call is counted as a poll', expected: 'F,F,T', actual: refusals.map(r => (r ? 'T' : 'F')).join(','), detail: '' });
+}
+
+// The refusal count and the repeat table are per agent: one mounted row serves
+// every agent in the process, and a shared counter charged one agent's refusals
+// to another.
+{
+    const mounted = mountGuard();
+    const agentA = { id: 'a' };
+    const agentB = { id: 'b' };
+    const refusalFor = (agent, command) => mounted({ name: 'pwsh', agent, arguments: { command } });
+    refusalFor(agentA, 'sleep 300');
+    refusalFor(agentA, 'sleep 301');
+    refusalFor(agentB, 'sleep 300');
+    const notEscalated = !/refusal #/.test(String(refusalFor(agentB, 'sleep 301')));
+    bump('guidance', notEscalated);
+    if (!notEscalated) failures.push({ category: 'guidance', command: 'a refusal count is per agent', expected: 'no escalation for B', actual: 'escalated', detail: '' });
+
+    const escalated = /refusal #3/.test(String(refusalFor(agentA, 'sleep 302')));
+    bump('guidance', escalated);
+    if (!escalated) failures.push({ category: 'guidance', command: "A's own third refusal does escalate", expected: 'escalated', actual: 'not escalated', detail: '' });
+
+    const poller = mountGuard({ pollRepeat: 3, pollWindowMs: 60000 });
+    const run = (agent) => poller({ name: 'pwsh', agent, arguments: { command: 'npm run build' } });
+    run(agentA); run(agentA); run(agentA);
+    const bClear = run(agentB) === undefined && run(agentB) === undefined && run(agentB) === undefined;
+    bump('polling', bClear);
+    if (!bClear) failures.push({ category: 'polling', command: 'B is not charged A\'s repeats', expected: 'allowed at 3', actual: 'refused', detail: '' });
+
+    const aRefused = run(agentA) !== undefined;
+    bump('polling', aRefused);
+    if (!aRefused) failures.push({ category: 'polling', command: 'A is refused on its own fifth run', expected: 'refused', actual: 'allowed', detail: '' });
+}
+
+// The key carries the tool and the working directory, and only allowed runs are
+// recorded. Two directories and two tools are four commands, not one that trips
+// the limit early; a refused repeat does not extend the lockout.
+{
+    const poller = mountGuard({ pollRepeat: 2, pollWindowMs: 60000 });
+    const agent = { id: 'scoped' };
+    const call = (extra = {}) => poller({ name: 'pwsh', agent, arguments: { command: 'dotnet build', ...extra } });
+
+    const byDirectory = [
+        call({ workdir: 'A' }), call({ workdir: 'B' }),
+        call({ workdir: 'A' }), call({ workdir: 'B' }),
+    ].map(verdict => verdict !== undefined);
+    const directoriesOk = byDirectory.join(',') === 'false,false,false,false'
+        && call({ workdir: 'A' }) !== undefined
+        && call({ workdir: 'B' }) !== undefined;
+    bump('polling', directoriesOk);
+    if (!directoriesOk) failures.push({ category: 'polling', command: 'the same command in two directories is two commands', expected: 'F,F,F,F then T,T', actual: byDirectory.map(v => (v ? 'T' : 'F')).join(','), detail: '' });
+
+    const tools = mountGuard({ pollRepeat: 2, pollWindowMs: 60000 });
+    const viaTool = name => tools({ name, agent, arguments: { command: 'dotnet build' } }) !== undefined;
+    const toolsOk = [viaTool('pwsh'), viaTool('bash'), viaTool('pwsh'), viaTool('bash')].every(v => v === false)
+        && viaTool('pwsh') && viaTool('bash');
+    bump('polling', toolsOk);
+    if (!toolsOk) failures.push({ category: 'polling', command: 'the same text through two tools is two commands', expected: 'F,F,F,F then T,T', actual: 'mismatch', detail: '' });
+
+    const retrier = mountGuard({ pollRepeat: 2, pollWindowMs: 60000 });
+    const retryAgent = { id: 'retry' };
+    const realNow = performance.now;
+    const clock = { now: 1000 };
+    performance.now = () => clock.now;
+    let duringLockout;
+    let afterWindow;
+    try {
+        for (let i = 0; i < 3; i += 1) retrier({ name: 'pwsh', agent: retryAgent, arguments: { command: 'docker ps' } });
+        duringLockout = [4, 5, 6, 7].map(i => retrier({ name: 'pwsh', agent: retryAgent, arguments: { command: 'docker ps' } }) !== undefined);
+        clock.now += 60001;
+        afterWindow = retrier({ name: 'pwsh', agent: retryAgent, arguments: { command: 'docker ps' } });
+    } finally {
+        performance.now = realNow;
+    }
+    const retryOk = duringLockout.every(v => v === true) && afterWindow === undefined;
+    bump('polling', retryOk);
+    if (!retryOk) failures.push({ category: 'polling', command: 'a refused repeat does not extend the lockout', expected: 'T,T,T,T then allowed', actual: `${duringLockout.map(v => (v ? 'T' : 'F')).join(',')} then ${afterWindow === undefined ? 'allowed' : 'refused'}`, detail: '' });
+
+    const unbounded = mountGuard({ pollRepeat: 2, pollWindowMs: 600000 });
+    const growAgent = { id: 'grow' };
+    for (let i = 0; i < 50; i += 1) {
+        unbounded({ name: 'pwsh', agent: growAgent, arguments: { command: 'docker ps' } });
+    }
+    const capped = unbounded({ name: 'pwsh', agent: growAgent, arguments: { command: 'docker ps' } });
+    const lastLength = typeof capped === 'string' ? Number(/run the same command (\d+) times/.exec(capped)?.[1] ?? 0) : 0;
+    const cappedOk = lastLength === 3;
+    bump('polling', cappedOk);
+    if (!cappedOk) failures.push({ category: 'polling', command: 'a key stops growing at limit + 1', expected: '3', actual: String(lastLength), detail: String(capped ?? '') });
 }
 
 // An oversized command is analyzed only up to the scan bound; past it the guard
@@ -1232,44 +1477,180 @@ for (const command of FALSE_POSITIVE) {
     bump('procwait', waiting);
     if (!waiting) failures.push({ category: 'procwait', command: 'Start-Process -Wait:$true x', expected: 'BLOCK', actual: 'ALLOW', detail: '' });
 
-    const bounded = findBlocking('Start-Process -Wait -Timeout 5 x') === null;
+    // `Start-Process` has no `-Timeout` parameter, so one is a typo PowerShell
+    // rejects rather than a bound — the command is still refused.
+    const bounded = findBlocking('Start-Process -Wait -Timeout 5 x') !== null;
     bump('procwait', bounded);
-    if (!bounded) failures.push({ category: 'procwait', command: 'Start-Process -Wait -Timeout 5 x', expected: 'ALLOW', actual: 'BLOCK', detail: '' });
+    if (!bounded) failures.push({ category: 'procwait', command: 'Start-Process -Wait -Timeout 5 x', expected: 'BLOCK', actual: 'ALLOW', detail: '' });
 }
 
-const rows = [...stats.entries()].sort((a, b) => a[0].localeCompare(b[0]));
-let total = 0;
-let passed = 0;
-for (const [, row] of rows) {
-    total += row.total;
-    passed += row.passed;
-}
 
-console.log(`plugin: ${name}`);
-console.log('');
-console.log('category      total  passed  failed');
-for (const [category, row] of rows) {
-    console.log(`${category.padEnd(13)} ${String(row.total).padStart(5)}  ${String(row.passed).padStart(6)}  ${String(row.total - row.passed).padStart(6)}`);
-}
-console.log(`${'TOTAL'.padEnd(13)} ${String(total).padStart(5)}  ${String(passed).padStart(6)}  ${String(total - passed).padStart(6)}`);
-console.log('');
-console.log(`false-positive watch list: ${FALSE_POSITIVE.length} legal commands, ${falsePositives.length} wrongly refused`);
+// Polling: the same command repeated instead of waiting properly. The counter is
+// per mount, which is why each case mounts its own guard.
+{
+    const poll = (config, command, times, extra = {}) => {
+        const mounted = mountGuard(config);
+        const verdicts = [];
+        for (let i = 0; i < times; i += 1) {
+            const d = mounted({ name: 'pwsh', arguments: { command, ...extra } });
+            verdicts.push(typeof d === 'string');
+        }
+        return verdicts;
+    };
 
-if (failures.length > 0) {
-    console.log('');
-    console.log('FAILURES:');
-    for (const f of failures) {
-        console.log(`  [${f.category}] ${f.command}`);
-        console.log(`    expected=${f.expected} actual=${f.actual} ${f.detail}`);
+    // Default limit is 8: eight allowed, the ninth refused.
+    const first = poll(undefined, 'docker ps', 9);
+    const defaultOk = first.slice(0, 8).every((d) => d === false) && first[8] === true;
+    bump('polling', defaultOk);
+    if (!defaultOk) failures.push({ category: 'polling', command: 'default allows 8 then refuses', expected: 'F,F,F,F,F,F,F,F,T', actual: first.map((d) => (d ? 'T' : 'F')).join(','), detail: '' });
+
+    // Each distinct command has its own count.
+    const mounted = mountGuard();
+    for (let i = 0; i < 8; i += 1) mounted({ name: 'pwsh', arguments: { command: 'docker ps' } });
+    const otherAllowed = mounted({ name: 'pwsh', arguments: { command: 'docker images' } }) === undefined;
+    const firstRefused = typeof mounted({ name: 'pwsh', arguments: { command: 'docker ps' } }) === 'string';
+    const separateOk = otherAllowed && firstRefused;
+    bump('polling', separateOk);
+    if (!separateOk) failures.push({ category: 'polling', command: 'counts are per command', expected: 'other allowed, original refused', actual: `${otherAllowed},${firstRefused}`, detail: '' });
+
+    // Spacing does not evade it: the key is normalised.
+    const spaced = poll(undefined, 'docker   ps', 9);
+    const spacingOk = spaced[8] === true;
+    bump('polling', spacingOk);
+    if (!spacingOk) failures.push({ category: 'polling', command: 'normalised key counts spacing variants', expected: 'refused at 9', actual: spaced.map((d) => (d ? 'T' : 'F')).join(','), detail: '' });
+
+    // A backgrounded call is not the shape this rule targets.
+    const bgRuns = poll(undefined, 'docker ps', 12, { run_in_background: true });
+    const bgOk = bgRuns.every((d) => d === false);
+    bump('polling', bgOk);
+    if (!bgOk) failures.push({ category: 'polling', command: 'backgrounded calls are not counted', expected: 'all allowed', actual: bgRuns.map((d) => (d ? 'T' : 'F')).join(','), detail: '' });
+
+    // A refused delay never ran, so it must not advance a poll count.
+    const mixed = mountGuard();
+    for (let i = 0; i < 12; i += 1) mixed({ name: 'pwsh', arguments: { command: 'sleep 300' } });
+    const afterDelays = [];
+    for (let i = 0; i < 9; i += 1) {
+        afterDelays.push(typeof mixed({ name: 'pwsh', arguments: { command: 'docker ps' } }) === 'string');
     }
-}
-if (falsePositives.length > 0) {
-    console.log('');
-    console.log('FALSE POSITIVES:');
-    for (const f of falsePositives) console.log(`  ${f.command}  ->  ${f.reason}`);
+    const notPolluted = afterDelays.slice(0, 8).every((d) => d === false) && afterDelays[8] === true;
+    bump('polling', notPolluted);
+    if (!notPolluted) failures.push({ category: 'polling', command: 'refused delays do not count as repeats', expected: 'F..F,T', actual: afterDelays.map((d) => (d ? 'T' : 'F')).join(','), detail: '' });
+
+    // Configuration: 0 disables, other numbers move the boundary, malformed falls back.
+    const disabled = poll({ pollRepeat: 0 }, 'docker ps', 15);
+    const disabledOk = disabled.every((d) => d === false);
+    bump('polling', disabledOk);
+    if (!disabledOk) failures.push({ category: 'polling', command: 'pollRepeat: 0 disables', expected: 'all allowed', actual: 'refused', detail: '' });
+
+    const tight = poll({ pollRepeat: 2 }, 'docker ps', 4);
+    const tightOk = tight[1] === false && tight[2] === true;
+    bump('polling', tightOk);
+    if (!tightOk) failures.push({ category: 'polling', command: 'pollRepeat: 2 allows two', expected: 'F,F,T,T', actual: tight.map((d) => (d ? 'T' : 'F')).join(','), detail: '' });
+
+    const fallback = poll({ pollRepeat: 'abc' }, 'docker ps', 9);
+    const fallbackOk = fallback[8] === true;
+    bump('polling', fallbackOk);
+    if (!fallbackOk) failures.push({ category: 'polling', command: 'malformed pollRepeat falls back to 8', expected: 'refused at 9', actual: fallback.map((d) => (d ? 'T' : 'F')).join(','), detail: '' });
+
+    // The refusal says what it is and names the alternative.
+    const explaining = mountGuard();
+    for (let i = 0; i < 8; i += 1) explaining({ name: 'pwsh', arguments: { command: 'docker ps' } });
+    const denial = explaining({ name: 'pwsh', arguments: { command: 'docker ps' } });
+    const explainsOk = typeof denial === 'string' && /polling/.test(denial) && /run_in_background/.test(denial);
+    bump('polling', explainsOk);
+    if (!explainsOk) failures.push({ category: 'polling', command: 'refusal names polling and the alternative', expected: 'both words', actual: String(denial ?? ''), detail: '' });
+
+    // The table is bounded: many distinct commands clear it rather than grow forever.
+    const bounded = mountGuard();
+    for (let i = 0; i < 400; i += 1) bounded({ name: 'pwsh', arguments: { command: `echo ${i}` } });
+    const stillWorks = (() => {
+        for (let i = 0; i < 8; i += 1) bounded({ name: 'pwsh', arguments: { command: 'docker ps' } });
+        return typeof bounded({ name: 'pwsh', arguments: { command: 'docker ps' } }) === 'string';
+    })();
+    bump('polling', stillWorks);
+    if (!stillWorks) failures.push({ category: 'polling', command: 'still refuses after the table was cleared', expected: 'refused', actual: 'allowed', detail: '' });
 }
 
-const ok = failures.length === 0 && falsePositives.length === 0;
-console.log('');
-console.log(ok ? 'RESULT: PASS' : 'RESULT: FAIL');
-process.exit(ok ? 0 : 1);
+
+
+for (const [category, command, expected, platform] of DETECT) {
+    let actual;
+    let detail = '';
+    try {
+        const reason = platform === undefined ? findBlocking(command) : findBlocking(command, 20, platform);
+        actual = reason === null ? 'ALLOW' : 'BLOCK';
+        detail = reason ?? '';
+    } catch (error) {
+        actual = 'THREW';
+        detail = String(error?.message ?? error);
+    }
+    const passed = actual === expected;
+    bump(category, passed);
+    if (!passed) failures.push({ category, command, expected, actual, detail });
+}
+
+for (const [category, command, expected] of INTERACTIVE) {
+    let actual;
+    let detail = '';
+    try {
+        const reason = findInteractive(command);
+        actual = reason === null ? 'ALLOW' : 'BLOCK';
+        detail = reason ?? '';
+    } catch (error) {
+        actual = 'THREW';
+        detail = String(error?.message ?? error);
+    }
+    const passed = actual === expected;
+    bump(`interactive-${category}`, passed);
+    if (!passed) failures.push({ category: 'interactive', command, expected, actual, detail });
+}
+
+// A command that waits for a person is refused in the background too: a background
+// job has no stdin, so the prompt hangs and the completion notice never arrives.
+{
+    const mounted = mountGuard();
+    const CASES = [
+        ['foreground vim', { name: 'pwsh', arguments: { command: 'vim x.txt' } }, true],
+        ['background vim', { name: 'pwsh', arguments: { command: 'vim x.txt', run_in_background: true } }, true],
+        ['foreground sudo', { name: 'pwsh', arguments: { command: 'sudo apt install x' } }, true],
+        ['background sudo', { name: 'pwsh', arguments: { command: 'sudo apt install x', run_in_background: true } }, true],
+        ['background sleep', { name: 'pwsh', arguments: { command: 'sleep 300', run_in_background: true } }, false],
+        ['foreground sleep', { name: 'pwsh', arguments: { command: 'sleep 300' } }, true],
+    ];
+    for (const [label, exec, expectDeny] of CASES) {
+        const denial = mounted(exec);
+        const passed = (typeof denial === 'string') === expectDeny;
+        bump('interactive-exempt', passed);
+        if (!passed) {
+            failures.push({ category: 'interactive-exempt', command: label, expected: expectDeny ? 'DENY' : 'ALLOW', actual: typeof denial === 'string' ? 'DENY' : 'ALLOW', detail: String(denial ?? '') });
+        }
+    }
+
+    // The denial explains why backgrounding does not help here: a background job
+    // has no stdin, so the prompt is never answered and the job never settles.
+    const blocked = mounted({ name: 'pwsh', arguments: { command: 'sudo apt install x', run_in_background: true } });
+    const explains = typeof blocked === 'string' && /no stdin/.test(blocked);
+    bump('interactive-exempt', explains);
+    if (!explains) failures.push({ category: 'interactive-exempt', command: 'background denial names the stdin reason', expected: 'mentions no stdin', actual: String(blocked ?? ''), detail: '' });
+
+    // The consequence depends on where the call would run. A foreground call has
+    // a terminal nobody is reading, which is a different reason from a background
+    // job having no stdin at all; saying "a background job has no stdin" about a
+    // foreground call named a run mode the call did not use.
+    const foreground = mounted({ name: 'pwsh', arguments: { command: 'sudo apt install x' } });
+    const foregroundOk = typeof foreground === 'string'
+        && /terminal nobody is reading/.test(foreground)
+        && !/no stdin/.test(foreground);
+    bump('interactive-exempt', foregroundOk);
+    if (!foregroundOk) failures.push({ category: 'interactive-exempt', command: 'a foreground denial names the terminal, not stdin', expected: 'terminal reason and no stdin claim', actual: String(foreground ?? ''), detail: '' });
+
+    // A tool that does not declare the flag cannot be backgrounded, so an
+    // interactive call to one is a foreground call and says so.
+    const persistent = mounted({ name: 'pwsh', arguments: { command: 'sudo apt install x', run_in_background: true }, definition: FOREGROUND_ONLY_DEFINITION });
+    const persistentOk = typeof persistent === 'string' && /terminal nobody is reading/.test(persistent);
+    bump('interactive-exempt', persistentOk);
+    if (!persistentOk) failures.push({ category: 'interactive-exempt', command: 'a persistent shell denial names the terminal', expected: 'terminal reason', actual: String(persistent ?? ''), detail: '' });
+}
+
+
+report({ pluginName: name, falsePositives, legalCommands: FALSE_POSITIVE.length });

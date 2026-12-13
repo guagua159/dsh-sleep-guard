@@ -3,7 +3,7 @@
  * REPL, a container handed the terminal.
  */
 
-import { basename, stripAssignment, hasArg, WRAPPER_VALUE_OPTIONS } from '../parse.js';
+import { basename, commandChain, hasArg } from '../parse.js';
 import { SHORT_CIRCUIT } from './shared.js';
 
 export {
@@ -50,13 +50,20 @@ const INTERACTIVE_TOOLS = new Map([
         why: '`sudo` waits for a password',
     }],
     ['ssh', {
-        // `-T` disables the pseudo-terminal; `BatchMode` disables the prompt.
-        safe: (args) => hasBatchMode(args) || hasArg(args, [/^-T$/u]),
+        // Only `BatchMode=yes` turns the prompt off. `-T` disables the
+        // pseudo-terminal, which is a different thing: the password and host-key
+        // questions are still asked, on stdin, and nothing answers them. It was
+        // listed as an exemption by mistake.
+        safe: (args) => hasBatchMode(args),
         why: '`ssh` waits for a password or host-key answer',
     }],
     ['scp', { safe: hasBatchMode, why: '`scp` waits for a password or host-key answer' }],
     ['sftp', { safe: hasBatchMode, why: '`sftp` waits for a password' }],
     ['less', {
+        // Conditional, not unconditional: `-F` quits only when the content fits
+        // one screen. A longer file still leaves the pager open on a terminal
+        // nobody is reading, so this is kept as an exemption the user can rely on
+        // for short output and is documented as such rather than as a guarantee.
         safe: (args) => hasArg(args, [/^-[A-Za-z]*F[A-Za-z]*$/u, /^--quit-if-one-screen$/u]),
         why: '`less` waits for keystrokes',
     }],
@@ -154,35 +161,23 @@ const TRANSPARENT_VALUE_OPTIONS = new Map([
  * @returns {{ word: string, args: string[] } | null}
  */
 function headOf(segment) {
-    const words = stripAssignment(segment).split(/\s+/u).filter(word => word !== '');
-    let i = 0;
-    while (i < words.length) {
-        // `VAR=value` prefixes are not the command itself.
-        if (/^[A-Za-z_][A-Za-z0-9_]*=/u.test(words[i])) { i += 1; continue; }
-        const word = basename(words[i]);
-        if (word === 'sudo') {
-            // The wrapper that prompts is the answer, unless it said it will not.
-            if (!words.slice(i + 1).some(arg => SUDO_NON_INTERACTIVE.has(arg))) break;
-            i += 1;
-            // Skip options and the values of options that take one: `sudo -u root
-            // vim` must reach vim, not stop at `root`.
-            const valueOptions = WRAPPER_VALUE_OPTIONS.get('sudo');
-            while (i < words.length) {
-                if (words[i] === '--') { i += 1; break; }
-                if (!words[i].startsWith('-')) break;
-                i += valueOptions.has(words[i]) ? 2 : 1;
-            }
-            continue;
+    // The shared chain already stepped over every wrapper's own options, so this
+    // only decides which step answers. It used to walk the words a second time
+    // with its own wrapper table, and the two tables drifted on `command -v`:
+    // this walker read the lookup as running the command it named.
+    const chain = commandChain(segment);
+    if (chain === null) return null;
+    for (const step of chain) {
+        // A `sudo` that may prompt is itself the answer; one that said it will
+        // not is a transparent step, and the command behind it is what waits.
+        if (step.word === 'sudo' && !step.args.some(arg => SUDO_NON_INTERACTIVE.has(arg))) {
+            return { word: step.word, args: step.args };
         }
-        if (!TRANSPARENT_WRAPPERS.has(word)) break;
-        const valueOptions = TRANSPARENT_VALUE_OPTIONS.get(word);
-        i += 1;
-        while (i < words.length && words[i].startsWith('-')) {
-            i += valueOptions !== undefined && valueOptions.has(words[i]) ? 2 : 1;
+        if (step.word !== 'sudo' && !TRANSPARENT_WRAPPERS.has(step.word)) {
+            return { word: step.word, args: step.args };
         }
     }
-    if (i >= words.length) return null;
-    return { word: basename(words[i]), args: words.slice(i + 1) };
+    return null;
 }
 
 /** Programs that print a page and exit, so `man -P <one>` does not wait. */
@@ -239,8 +234,12 @@ function interactiveReason(segment) {
         if (hasArg(args, SHORT_CIRCUIT)) return null;
         const first = args.find(arg => arg !== '');
         if (first === undefined) return `an interactive \`${word}\` reads stdin forever`;
-        if (BATCH_FLAGS.has(first)) return null;
         const prompts = PROMPT_WITH_ARGUMENT.has(word);
+        // A batch flag anywhere among the arguments ends the question: `psql mydb
+        // -c "select 1"` connects, runs the statement and exits. Only the first
+        // argument was read, so that call was refused as an interactive session.
+        const batch = args.find(arg => BATCH_FLAGS.has(arg) || /^(?:-c|--command|--eval|-e|--execute)(?:=|.)/u.test(arg));
+        if (batch !== undefined) return null;
         // A bare script argument runs a file and exits, unless this client treats
         // its first argument as a database to open.
         if (!first.startsWith('-') && !prompts) return null;
@@ -255,8 +254,16 @@ function interactiveReason(segment) {
 
     // `docker run/exec -it` hands the container the terminal.
     if (word === 'docker' || word === 'podman') {
-        const verb = args.find(arg => !arg.startsWith('-')) ?? '';
-        if ((verb === 'run' || verb === 'exec') && hasArg(args, [/^-[a-z]*i[a-z]*$/u, /^--interactive$/u])) {
+        const verbAt = args.findIndex(arg => !arg.startsWith('-'));
+        const verb = verbAt < 0 ? '' : args[verbAt];
+        if (verb !== 'run' && verb !== 'exec') return null;
+        // Only the container's own options count. `docker exec box grep -i key
+        // log` passes `-i` to `grep`, which is the opposite of attaching a
+        // terminal; scanning the whole argument list refused that call.
+        const rest = args.slice(verbAt + 1);
+        let imageAt = rest.findIndex(arg => !arg.startsWith('-'));
+        const own = imageAt < 0 ? rest : rest.slice(0, imageAt);
+        if (hasArg(own, [/^-[a-z]*i[a-z]*$/u, /^--interactive$/u])) {
             return `\`${word} ${verb} -i\` attaches an interactive terminal`;
         }
     }

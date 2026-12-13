@@ -7,6 +7,8 @@
  * by `dropHereStrings`/`dropHeredocs` stay private to it.
  */
 
+import { WRAPPERS } from './parse.js';
+
 export {
     MAX_SCAN_CHARS,
     dropHereStrings,
@@ -17,6 +19,25 @@ export {
     nestedCommands,
     segments,
 };
+
+/**
+ * The text nested commands are extracted from.
+ *
+ * A payload inside quotes is data to every other pass — `echo "sleep 240"` must
+ * not be read as a sleep — but a payload behind `bash -c` or inside `$(…)` is a
+ * command that will run. Running the extraction on the quote-stripped text lost
+ * every quoted payload, so `bash -c "vim notes.txt"` and `echo "$(sleep 20)"`
+ * were allowed.
+ *
+ * Heredoc and here-string bodies, comments and redirections are already gone by
+ * the time this is called; quotes are what it needs to keep.
+ *
+ * @param {string} scoped - the command, cut at {@link MAX_SCAN_CHARS}.
+ * @returns {string} the same text with quoted passages left intact.
+ */
+export function nestedText(scoped) {
+    return scoped;
+}
 
 /**
  * Longest command line analyzed in full.
@@ -74,8 +95,33 @@ function dropBodies(command, openOf) {
  * @returns {string}
  */
 function hereStringTerminator(line) {
-    const opened = /@(['"])\s*$/u.exec(line);
+    // The opener must end the line, and a comment after it means it does not:
+    // `@' # note` is not an opener.
+    const opened = /@(['"])\s*$/.exec(commentlessTail(line));
     return opened === null ? '' : `${opened[1]}@`;
+}
+
+/**
+ * The line with any comment removed, quotes respected.
+ *
+ * @param {string} line
+ * @returns {string} the part of the line that is not a comment.
+ */
+function commentlessTail(line) {
+    let quote = '';
+    for (let i = 0; i < line.length; i += 1) {
+        const char = line[i];
+        if (quote !== '') {
+            if (char === quote) quote = '';
+            continue;
+        }
+        if (char === '"' || char === "'") {
+            quote = char;
+            continue;
+        }
+        if (char === '#' && (i === 0 || /[\s;&|({]/u.test(line[i - 1]))) return line.slice(0, i);
+    }
+    return line;
 }
 
 /**
@@ -129,6 +175,12 @@ function heredocTerminator(line) {
             quote = char;
             continue;
         }
+        // A `#` that starts a word opens a comment to the end of the line, so
+        // nothing after it can open a heredoc. `Write-Output x # << EOF` names a
+        // delimiter that is only a comment; taking it as an opener blanked every
+        // line after it and hid a real command. A `#` glued to an argument is
+        // literal, as in `dropComments`.
+        if (char === '#' && (i === 0 || /[\s;&|({]/u.test(line[i - 1]))) return '';
         if (char === '(' && line[i + 1] === '(') {
             arithmetic += 1;
             i += 1;
@@ -176,6 +228,21 @@ function stripQuoted(command) {
     let i = 0;
     while (i < command.length) {
         const char = command[i];
+        // A `#` that starts a word opens a comment to the end of its line, and
+        // nothing inside a comment opens a quote. Without this, the apostrophe
+        // in `Write-Output x # @'` paired with one on a later line and blanked
+        // the commands between them. A `#` glued to an argument stays literal,
+        // as in `dropComments`.
+        if (char === '#' && (i === 0 || /[\s;&|({]/u.test(command[i - 1]))) {
+            const end = command.indexOf('\n', i);
+            if (end < 0) {
+                out += command.slice(i);
+                break;
+            }
+            out += command.slice(i, end + 1);
+            i = end + 1;
+            continue;
+        }
         if (char === '"' || char === "'") {
             const closing = command.indexOf(char, i + 1);
             if (closing < 0) {
@@ -191,7 +258,13 @@ function stripQuoted(command) {
             // argument after an ordinary word (`echo "sleep 240"`) stays a
             // placeholder, which is what keeps prose from looking like a call.
             const oneWord = /^[A-Za-z0-9_$@%.:=+\-\/]+$/u.test(value);
-            const commandSlot = /(?:^|[\s;|&(])(?:-c|-Command|--command)\s*$/iu.test(command.slice(0, i));
+            // Only the tail before the quote decides whether this is a command
+            // slot, and the longest flag it can hold is `--command ` — twelve
+            // characters plus one separator. Slicing the whole prefix for every
+            // quote made a line of many quotes scan its own length once per
+            // quote: 65 KiB of dense quotes cost about 21 ms.
+            const before = i >= 16 ? command.slice(i - 16, i) : command.slice(0, i);
+            const commandSlot = /(?:^|[\s;|&(])(?:-c|-Command|--command)\s*$/iu.test(before);
             out += oneWord || commandSlot ? value : ' quoted ';
             i = closing + 1;
             continue;
@@ -203,16 +276,69 @@ function stripQuoted(command) {
 }
 
 /**
- * Remove descriptor redirections so `2>&1` is not mistaken for a background `&`.
+ * Apply a transform to the parts of a command that lie outside quotes.
  *
- * @param {string} text - quote-stripped command line.
+ * Quoted text is data, not a command line: a `>` inside `"a > b"` compares or
+ * prints, it does not redirect. The passes that run before `stripQuoted` still
+ * see raw quotes, so they have to respect them themselves.
+ *
+ * An unpaired quote keeps the rest of the line literal, as in `stripQuoted`.
+ *
+ * @param {string} text - the command line, quotes intact.
+ * @param {(part: string) => string} transform - applied to each unquoted part.
+ * @returns {string} the text with each unquoted part transformed.
+ */
+function mapOutsideQuotes(text, transform) {
+    let out = '';
+    let i = 0;
+    while (i < text.length) {
+        const char = text[i];
+        if (char === '"' || char === "'") {
+            const closing = text.indexOf(char, i + 1);
+            if (closing < 0) {
+                out += text.slice(i);
+                break;
+            }
+            out += text.slice(i, closing + 1);
+            i = closing + 1;
+            continue;
+        }
+        let next = text.length;
+        const single = text.indexOf('"', i);
+        const double = text.indexOf("'", i);
+        if (single >= 0) next = Math.min(next, single);
+        if (double >= 0) next = Math.min(next, double);
+        out += transform(text.slice(i, next));
+        i = next;
+    }
+    return out;
+}
+
+/**
+ * Remove redirections so `2>&1` is not mistaken for a background `&`, and so a
+ * redirect target is not read as an argument of the command in front of it.
+ *
+ * `Start-Sleep 20 > $null` waits twenty seconds and prints nothing; read
+ * literally, the duration parser saw `>` and `$null` as operands and gave up.
+ * A plain `>` redirect is therefore dropped together with its target.
+ *
+ * The operator must start a word — after whitespace or at the start of the
+ * text — so `-gt` and `a>=b` are left alone, and input redirects (`< file`)
+ * are left alone because they cannot hide a delay.
+ *
+ * @param {string} text - the command line, quotes intact.
  * @returns {string}
  */
 function dropRedirections(text) {
-    return text
+    return mapOutsideQuotes(text, part => part
+        // Descriptor duplications carry no target.
         .replace(/\d*>&\d*/gu, ' ')
-        .replace(/&>>?/gu, ' ')
-        .replace(/<\d*&/gu, ' ');
+        .replace(/<\d*&/gu, ' ')
+        // Everything else redirects to a file or a variable, and the target is
+        // dropped with the operator: `sleep 300 &> out.log` waits five minutes
+        // just as `sleep 300 > out.log` does. `&&` is not a redirect — the
+        // operator needs a `>` — so a background `&` is untouched.
+        .replace(/(^|\s)(?:\d*&>>?|\d*>>?)\s*\S+/gu, '$1 '));
 }
 
 /**
@@ -223,16 +349,29 @@ function dropRedirections(text) {
  * A segment ended by a bare `&` was backgrounded: the shell returns at once, so
  * its delay costs nothing and it must not be refused.
  *
+ * Each segment also carries where it starts in the text, so a whole-text pass
+ * can tell which segments a match falls inside.
+ *
  * @param {string} text - quote-stripped command line.
- * @returns {{ text: string, background: boolean }[]}
+ * @returns {{ text: string, background: boolean, start: number, end: number }[]}
  */
 function segments(text) {
     const parts = text.split(/(&&|\|\||[;|\r\n]|&)/u);
     const out = [];
+    let offset = 0;
     for (let i = 0; i < parts.length; i += 2) {
-        const body = (parts[i] ?? '').trim();
-        if (body === '') continue;
-        out.push({ text: body, background: parts[i + 1] === '&' });
+        const raw = parts[i] ?? '';
+        const leading = raw.length - raw.trimStart().length;
+        const body = raw.trim();
+        if (body !== '') {
+            out.push({
+                text: body,
+                background: parts[i + 1] === '&',
+                start: offset + leading,
+                end: offset + leading + body.length,
+            });
+        }
+        offset += raw.length + (parts[i + 1] ?? '').length;
     }
     return out;
 }
@@ -258,9 +397,30 @@ function segments(text) {
  * @returns {string} the text with every comment removed.
  */
 function dropComments(text) {
-    return text
-        .replace(/<#[\s\S]*?#>/gu, ' ')
-        .replace(/(^|[\s;&|({])#[^\n]*/gu, '$1');
+    // One walk, not two passes of replacement. The block form used to be a lazy
+    // match restarted at every `<#`, so a line of unterminated openers searched
+    // the rest of the text once per opener: 16 KiB to 64 KiB of them cost 1.5 ms
+    // to 17.5 ms in this stage alone. Here each `<#` either finds its `#>` and
+    // skips the body, or finds none and leaves the opener literal — the same
+    // text the lazy match produced, in one pass.
+    let out = '';
+    let i = 0;
+    while (i < text.length) {
+        const opener = text.indexOf('<#', i);
+        if (opener < 0) {
+            out += text.slice(i);
+            break;
+        }
+        out += text.slice(i, opener);
+        const closer = text.indexOf('#>', opener + 2);
+        if (closer < 0) {
+            out += text.slice(opener);
+            break;
+        }
+        out += ' ';
+        i = closer + 2;
+    }
+    return out.replace(/(^|[\s;&|({])#[^\n]*/gu, '$1');
 }
 
 /**
@@ -287,11 +447,34 @@ function nestedCommands(text, depth = 0) {
         found.push(match[1]);
     }
     // `sh|bash|dash|zsh|ksh -c <payload>` / `pwsh -Command <payload>`.
-    // When stripQuoted kept a command-like payload verbatim there are no
-    // quotes left, so accept the next word(s) up to a shell separator as the
-    // payload (`bash -c sleep 30`).
-    for (const match of text.matchAll(/\b(?:sh|bash|dash|zsh|ksh|pwsh|powershell)\s+(?:-c|-Command)\s+(?:"([^"]*)"|'([^']*)'|([^;&|\n]+))/giu)) {
-        found.push(match[1] ?? match[2] ?? match[3] ?? '');
+    //
+    // The payload is taken only when a shell really runs it, which means the
+    // verb stands where a command starts. A regex over the whole text cannot
+    // tell that from prose — `echo bash -c sleep 30` prints a sentence, and its
+    // `bash` also follows a space — so each segment is judged on its own: the
+    // verb must be the segment's command word, after any wrappers.
+    //
+    // The payload itself may be quoted or bare. When it is quoted the text still
+    // holds the quotes (this pass runs on the raw text, see `nestedText`), so the
+    // quoted form is read first; the bare form takes the next word up to a shell
+    // separator, which is `bash -c sleep 30`.
+    //
+    // A regex cannot express "the first word of the segment": a lazy prefix
+    // skips `echo ` and matches the `bash` behind it just the same. So the
+    // segment is split into words and the runner has to be the command word —
+    // the first word that is not a `VAR=value` prefix or a known wrapper.
+    const RUNNERS = new Set(['sh', 'bash', 'dash', 'zsh', 'ksh', 'pwsh', 'powershell']);
+    for (const { text: segment } of segments(text)) {
+        const words = segment.split(/\s+/u).filter(word => word !== '');
+        let at = 0;
+        while (at < words.length && (/^[A-Za-z_][A-Za-z0-9_]*=/u.test(words[at])
+            || WRAPPERS.has(words[at].toLowerCase()))) at += 1;
+        if (at >= words.length || !RUNNERS.has(words[at].toLowerCase())) continue;
+        if (words[at + 1] !== '-c' && words[at + 1]?.toLowerCase() !== '-command') continue;
+        const payload = words.slice(at + 2).join(' ');
+        if (payload === '') continue;
+        const quoted = /^(?:"([^"]*)"|'([^']*)')/u.exec(payload);
+        found.push(quoted === null ? payload : (quoted[1] ?? quoted[2] ?? ''));
     }
     if (found.length === 0) return '';
     return found.map(inner => `${inner}\n${nestedCommands(inner, depth + 1)}`).join('\n');

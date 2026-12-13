@@ -23,13 +23,13 @@
 // parsing, and the three rule groups. This file owns the row: settings, the
 // prompt section, refusal wording and logging, and the guard that ties them.
 
-import { MAX_SCAN_CHARS, dropHereStrings, dropHeredocs, stripQuoted, dropRedirections, dropComments, nestedCommands, segments } from './src/text.js';
-import { commandOf, hasArg } from './src/parse.js';
-import { formatSeconds } from './src/format.js';
-import { FOLLOW, SHORT_CIRCUIT, KINDS, verdict } from './src/rules/shared.js';
-import { sleepSeconds, pingBounded, unboundedProcessWait, WAIT_FOR_EXIT, devServerReason, START_SLEEP, inCommandPosition, loopReason } from './src/rules/delay.js';
-import { interactiveReason } from './src/rules/interactive.js';
+import { INTERACTIVE_PREFIX, findBlocking, findInteractive, interactiveIn, blockingIn, blockingVerdict, nestedOf, prepare, isInteractive } from './src/judge.js';
+import { KINDS } from './src/rules/shared.js';
 import { waitReason } from './src/rules/wait.js';
+
+// The judging pipeline lives in `src/judge.js`. These names are the package's
+// public surface and stay exported from here with the same values.
+export { INTERACTIVE_PREFIX, findBlocking, findInteractive };
 
 export const name = 'dsh-sleep-guard';
 
@@ -42,6 +42,9 @@ export const inject = ['tools'];
  * `bash` and `pwsh` cover both the regular and the persistent variants: the
  * persistent tools register under the same names and take only `{ command }`,
  * with no `run_in_background`, so they are the ones most in need of a guard.
+ * Because the names are shared, a background flag is believed only when the
+ * definition the host resolved for the call declares it — see
+ * {@link runsInBackground}.
  * `pwsh_persistent`, `shell` and `ops_bash` are not registered by any shipped
  * package on this profile; they are kept for profiles that install a matching
  * tool (dsh-ops provides `ops_bash`) and never match otherwise.
@@ -106,26 +109,42 @@ const POLL_MAX_KEY_CHARS = 4096;
  * grows past {@link POLL_MAX_TRACKED}. Losing that state costs a missed refusal,
  * never a wrong one, which is the direction a guard should fail.
  *
- * The command is keyed after whitespace normalisation only. Normalising further —
- * dropping paths or arguments — would merge commands that differ in what they
- * check, and refusing one because another repeated is a false positive.
+ * The command is keyed after whitespace normalisation only, together with the
+ * tool that runs it and the directory it runs in. Normalising further — dropping
+ * paths or arguments — would merge commands that differ in what they check, and
+ * refusing one because another repeated is a false positive. The tool and the
+ * working directory are part of what the command does: the same `dotnet build`
+ * in two checkout directories is two builds, and the same text through two tools
+ * is two calls.
+ *
+ * Only runs the guard allows are recorded, and a refused repeat is not recorded
+ * either: an agent that keeps retrying the same refused call must not keep
+ * extending its own lockout, which is what recording attempts did. `now` is a
+ * monotonic reading, so a wall-clock adjustment cannot move the window.
  *
  * @param {number} limit - how many repeats are allowed inside the window.
  * @param {number} windowMs - the window.
- * @returns {(command: string, now: number) => number} records a run and returns
- *   how many times that command has now run inside the window, or 0 when the
- *   command is not countable (empty, or too long to be a check).
+ * @returns {(command: string, now: number, scope?: string) => number} counts a
+ *   run and returns how many times that key has now run inside the window, or 0
+ *   when the command is not countable (empty, or too long to be a check).
  */
 function createPollCounter(limit, windowMs) {
     const runs = new Map();
-    return (command, now) => {
+    // `limit + 1` is all the state the rule needs: the (limit+1)th run is the
+    // refusal, and nothing after it changes the verdict, so a key cannot grow
+    // past this even if an agent retries forever.
+    const keep = limit + 1;
+    return (command, now, scope = '') => {
         if (typeof command !== 'string') return 0;
-        const key = command.replace(/\s+/gu, ' ').trim();
+        const normalised = command.replace(/\s+/gu, ' ').trim();
         // A check is a short command. Capping the key at POLL_MAX_KEY_CHARS keeps
         // the table bounded by bytes rather than by entries alone: 256 keys of
         // 64 KiB was about 23 MB of retained text, and a generated blob that
-        // long is not a poll worth counting.
-        if (key === '' || key.length > POLL_MAX_KEY_CHARS) return 0;
+        // long is not a poll worth counting. The bound is read before the
+        // normalising pass, so a long command that would collapse to a short key
+        // is not scanned in full first.
+        if (normalised === '' || normalised.length > POLL_MAX_KEY_CHARS) return 0;
+        const key = `${scope}\u0000${normalised}`;
         let times = runs.get(key);
         if (times === undefined) {
             if (runs.size >= POLL_MAX_TRACKED) runs.clear();
@@ -135,18 +154,13 @@ function createPollCounter(limit, windowMs) {
         // Drop anything older than the window before counting, so the array cannot
         // grow without bound on a command that runs many times a day.
         const fresh = times.filter(t => now - t <= windowMs);
-        fresh.push(now);
+        // A refused repeat is not recorded: the caller passes the same key back
+        // only for runs it allowed, and a key already at its cap stops growing.
+        if (fresh.length < keep) fresh.push(now);
         runs.set(key, fresh);
         return fresh.length;
     };
 }
-
-/**
- * A segment whose whole command is `wait` with either no operands or shell job
- * operands (`wait $!`, `wait 1`, `wait %1`) — all join backgrounded work. The
- * trailing `\s+` keeps `waitfor` (a different command) from matching.
- */
-const BARE_WAIT = /^\s*wait(?:\s+(?:\$!|%?\d+|\$\d+))*\s*$/iu;
 
 /**
  * Longest prompt section this plugin will inject, in characters.
@@ -197,8 +211,17 @@ const REPEAT_AT = 3;
  * in a patch must not silently disable the guard.
  *
  * @param {unknown} config - the raw `config` of the patch row, if any.
- * @returns {{ shellTools: Set<string>, minSeconds: number, maxWaitMs: number }} the active settings.
+ * @returns {{ shellTools: Set<string>, scriptPathTools: Set<string>, minSeconds: number,
+ *   maxWaitMs: number, pollRepeat: number, pollWindowMs: number }} the active settings.
  */
+function nameList(value) {
+    if (!Array.isArray(value)) return [];
+    return value
+        .filter(tool => typeof tool === 'string')
+        .map(tool => tool.trim())
+        .filter(tool => tool !== '');
+}
+
 function resolveSettings(config) {
     const raw = config !== null && typeof config === 'object' ? config : {};
     const minSeconds = typeof raw.minSeconds === 'number'
@@ -210,25 +233,25 @@ function resolveSettings(config) {
         ? raw.maxWaitMs
         : MAX_WAIT_MS;
     // 0 turns polling detection off, which is the one value that must survive the
-    // "malformed falls back to the default" rule.
+    // "malformed falls back to the default" rule. A fraction is not a count:
+    // `pollRepeat: 0.5` used to floor to 0 and switch polling off, the opposite
+    // of what the setting says, so anything but a safe integer falls back.
     const pollRepeat = typeof raw.pollRepeat === 'number'
-        && Number.isFinite(raw.pollRepeat) && raw.pollRepeat >= 0
-        ? Math.floor(raw.pollRepeat)
+        && Number.isSafeInteger(raw.pollRepeat) && raw.pollRepeat >= 0
+        ? raw.pollRepeat
         : POLL_REPEAT_LIMIT;
     const pollWindowMs = typeof raw.pollWindowMs === 'number'
         && Number.isFinite(raw.pollWindowMs) && raw.pollWindowMs > 0
         ? raw.pollWindowMs
         : POLL_WINDOW_MS;
-    const listed = Array.isArray(raw.shellTools)
-        ? raw.shellTools.filter(tool => typeof tool === 'string' && tool !== '')
-        : [];
+    const listed = nameList(raw.shellTools);
     // Tools whose `command` is a path to a script file, so the command text is
     // not what runs. Empty by default: no shipped shell tool declares
     // `script_path`, and the host accepts undeclared arguments, so trusting the
-    // property alone let any caller switch the guard off for one call.
-    const scriptListed = Array.isArray(raw.scriptPathTools)
-        ? raw.scriptPathTools.filter(tool => typeof tool === 'string' && tool !== '')
-        : [];
+    // property alone let any caller switch the guard off for one call. Names
+    // are trimmed, so a stray space cannot turn the list into one that matches
+    // nothing.
+    const scriptListed = nameList(raw.scriptPathTools);
     return {
         shellTools: listed.length > 0 ? new Set(listed) : SHELL_TOOLS,
         scriptPathTools: new Set(scriptListed),
@@ -247,185 +270,36 @@ function resolveSettings(config) {
  * able to tell them apart without re-parsing prose. The prefix is a marker, not
  * part of the sentence shown to the model.
  */
-export const INTERACTIVE_PREFIX = 'interactive: ';
 
 /**
- * Remove {@link INTERACTIVE_PREFIX} from the front of a reason.
+ * Whether this call really runs in the background.
  *
- * Only the front: the prefix is a marker this plugin writes, so a reason that
- * merely mentions the same text later must keep it.
+ * The flag alone is not evidence. The host's parameter object is open, so a
+ * caller can pass `run_in_background: true` to a tool that never reads it — a
+ * persistent shell takes only `command` and runs it in the foreground. Trusting
+ * the property alone excused exactly those calls, which is the same mistake
+ * `script_path` used to make.
  *
- * @param {string} reason
- * @returns {string}
+ * The definition the host resolved for the call is the authority: a tool that
+ * does not declare `run_in_background` cannot be backgrounded, so the call is
+ * judged as foreground. A call with no visible definition cannot be confirmed
+ * either way and is judged as foreground too.
+ *
+ * @param {unknown} exec - the tool execution handed to the guard.
+ * @returns {boolean} whether the call returns immediately as a background job.
  */
-function stripInteractivePrefix(reason) {
-    return reason.startsWith(INTERACTIVE_PREFIX) ? reason.slice(INTERACTIVE_PREFIX.length) : reason;
-}
-
-/**
- * The text every detector reads: the head of the command with here-string and
- * heredoc bodies, quoted passages and descriptor redirections removed.
- *
- * Both finders run the same chain, and it is the most expensive part of a
- * call, so it is done once and shared by the guard. An oversized command is
- * cut at {@link MAX_SCAN_CHARS}: the tail is not analyzed, which fails open
- * rather than guessing.
- *
- * @param {unknown} command - the raw `command` argument.
- * @returns {string | null} the prepared text, or null when there is nothing to read.
- */
-function prepare(command) {
-    if (typeof command !== 'string' || command === '') return null;
-    const scoped = command.length > MAX_SCAN_CHARS ? command.slice(0, MAX_SCAN_CHARS) : command;
-    // Comments go before every pass, not just the loop match: a commented-out
-    // `Start-Sleep 300` or `.WaitForExit()` used to be read as a real call and
-    // refuse an ordinary command.
-    return dropComments(stripQuoted(dropRedirections(dropHeredocs(dropHereStrings(scoped)))));
-}
-
-/**
- * Find the reason a command waits for a person, if any.
- *
- * Split from `findBlocking` because the two classes are exempted differently:
- * `run_in_background` excuses a delay, but not an interactive command — a
- * background job has no stdin, so the prompt hangs invisibly and the agent waits
- * for a completion notice that cannot arrive.
- *
- * The returned reason carries {@link INTERACTIVE_PREFIX} so `findBlocking` and
- * the guard can tell it apart from a delay.
- *
- * @param {string} command - the raw shell command.
- * @returns {string | null} a prefixed reason, or null when nothing prompts.
- */
-export function findInteractive(command) {
-    const text = prepare(command);
-    const found = text === null ? null : interactiveIn(text);
-    return found === null ? null : found.reason;
-}
-
-/** {@link findInteractive} on already-prepared text, as a verdict. */
-function interactiveIn(text) {
-    for (const { text: body } of segments(text)) {
-        const reason = interactiveReason(body);
-        if (reason !== null) return verdict(KINDS.INTERACTIVE, `${INTERACTIVE_PREFIX}${reason}`);
-    }
-    return null;
-}
-
-/**
- * Find the reason a command would block the turn, if any.
- *
- * @param {string} command - the raw shell command.
- * @param {number} [minSeconds] - shortest foreground delay to refuse.
- * @param {string} [platform] - `process.platform` of the running host; the
- *   `ping` bound differs between Windows and MSYS/Linux.
- * @returns {string | null} a human-readable reason, or null when nothing blocks.
- */
-export function findBlocking(command, minSeconds = MIN_SECONDS, platform = process.platform) {
-    const text = prepare(command);
-    const found = text === null ? null : blockingVerdict(text, minSeconds, platform);
-    return found === null ? null : found.reason;
-}
-
-/**
- * Judge prepared text, including nested commands (`$(sleep 30)`, `bash -c
- * 'sleep 30'`) that hide a delay from the outer command's segments.
- */
-function blockingVerdict(text, minSeconds, platform) {
-    let found = blockingIn(text, minSeconds, platform);
-    if (found === null) {
-        const inner = nestedCommands(text);
-        if (inner !== '') found = blockingIn(inner, minSeconds, platform);
-    }
-    return found;
-}
-
-/** {@link findBlocking} on already-prepared text, as a verdict. */
-function blockingIn(text, minSeconds, platform = process.platform) {
-
-    // PowerShell has its own delay cmdlet, which may sit inside a block. The
-    // regex finds the verb anywhere; only command position counts, so prose
-    // that merely names it (`echo Start-Sleep 30`) stays allowed.
-    for (const match of text.matchAll(START_SLEEP)) {
-        if (!inCommandPosition(text, match.index)) continue;
-        const args = (match[1] ?? '').split(/\s+/u).filter(word => word !== '');
-        const seconds = sleepSeconds(args);
-        if (seconds !== null && seconds >= minSeconds) return verdict(KINDS.SLEEP, `a ${formatSeconds(seconds)} foreground sleep`);
-    }
-
-    // A method call, not a command word, so no segment sees it: `$p.WaitForExit()`
-    // waits as long as the process runs. Prose mentioning the name stays allowed.
-    if (WAIT_FOR_EXIT.test(text)) return verdict(KINDS.PROCESS, 'a `WaitForExit()` call with no timeout that lasts as long as the process does');
-
-    // A loop hides its delay from the per-segment check, so it is matched first.
-    const loop = loopReason(text, minSeconds);
-    if (loop !== null) return loop;
-
-    // `cmd &` returns immediately — unless a later `wait` joins it back into the
-    // foreground, which makes `sleep 300 & wait` block for the full 300 s. Only a
-    // bare `wait` *after* the `&` can join it, so `wait; sleep 300 &` is still
-    // allowed; inside a loop body the loop pass has already judged it.
-    const parts = segments(text);
-    const firstWait = parts.findIndex(part => !part.background && BARE_WAIT.test(part.text));
-    for (let index = 0; index < parts.length; index += 1) {
-        const { text: body, background } = parts[index];
-        // `cmd &` returns immediately, so it never holds the turn.
-        if (background && !(firstWait >= 0 && firstWait > index)) continue;
-        const parsed = commandOf(body);
-        if (parsed === null) continue;
-        const { word, args } = parsed;
-
-        // POSIX `sleep` and the PowerShell `Sleep` alias.
-        if (word === 'sleep' || word === 'start-sleep') {
-            const seconds = sleepSeconds(args);
-            if (seconds !== null && seconds >= minSeconds) return verdict(KINDS.SLEEP, `a ${formatSeconds(seconds)} foreground sleep`);
-            continue;
-        }
-
-        // `tail -f` / `-F` / `--follow` never returns on its own.
-        if (word === 'tail' && hasArg(args, FOLLOW)) {
-            return verdict(KINDS.FOLLOW, 'a following `tail` that never returns');
-        }
-
-        // `watch` re-runs its command forever.
-        if (word === 'watch') {
-            if (hasArg(args, SHORT_CIRCUIT)) continue;
-            return verdict(KINDS.WATCH, 'a `watch` loop that never returns');
-        }
-
-        // `ping` without a bound runs until interrupted. What counts as a bound
-        // differs per platform, so the rule lives in pingBounded().
-        if ((word === 'ping' || word === 'ping6') && !pingBounded(args, platform)) {
-            return verdict(KINDS.PING, 'a `ping` without a count that never returns');
-        }
-
-        // Follow-mode log readers. `-f` only means follow after a `logs` verb:
-        // `docker build -f Dockerfile` and `kubectl apply -f x.yaml` name a file,
-        // so the flag alone must not match. Testing for the `logs` token instead
-        // of a fixed position keeps `docker compose -f box.yml logs -f` working,
-        // because compose's own global options would shift the verb along.
-        if (word === 'journalctl' && hasArg(args, FOLLOW)) {
-            return verdict(KINDS.FOLLOW, 'a follow-mode log reader that never returns');
-        }
-        // Only flags after the `logs` verb count: `docker compose -f box.yml logs`
-        // names a compose file, and that `-f` is not a follow.
-        const logsAt = args.indexOf('logs');
-        if ((word === 'docker' || word === 'docker-compose' || word === 'kubectl')
-            && logsAt >= 0 && hasArg(args.slice(logsAt + 1), FOLLOW)) {
-            return verdict(KINDS.FOLLOW, 'a follow-mode log reader that never returns');
-        }
-
-        // Dev servers are foreground processes by nature.
-        const server = devServerReason(word, args);
-        if (server !== null) return server;
-
-        // A process wait with no ceiling holds the turn for as long as the
-        // process runs, which can be forever.
-        if (unboundedProcessWait(word, args)) {
-            return verdict(KINDS.PROCESS, 'a `Start-Process -Wait`/`Wait-Process` with no timeout that lasts as long as the process does');
-        }
-    }
-    return null;
+function runsInBackground(exec) {
+    if (exec?.arguments?.run_in_background !== true) return false;
+    const definition = exec?.definition;
+    if (definition === null || typeof definition !== 'object') return false;
+    const parameters = definition.parameters;
+    if (parameters === null || typeof parameters !== 'object') return false;
+    const properties = parameters.properties;
+    if (properties !== null && typeof properties === 'object'
+        && Object.hasOwn(properties, 'run_in_background')) return true;
+    // A registry that hands the property map straight through, without the
+    // compiled object wrapper, is read the same way.
+    return Object.hasOwn(parameters, 'run_in_background');
 }
 
 /**
@@ -480,9 +354,13 @@ export function guidanceFor(found) {
         case KINDS.PING:
             return 'Bound the run with a packet count, or start it in a background job.';
         case KINDS.PROCESS:
+            // Only the cmdlets that really take a timeout are named: `Start-Process`
+            // has no `-Timeout`, so telling the model to add one produces a call
+            // PowerShell rejects instead of a bounded wait.
             return 'Start it in a background job and collect it with job_output, or give the wait a '
-                + 'timeout (-Timeout for the cmdlets, WaitForExit(30000) for the method) so it '
-                + 'returns on its own.';
+                + 'ceiling it really has: -Timeout for Wait-Process and Wait-Job, '
+                + 'WaitForExit(30000) for the method. Start-Process -Wait has no timeout to '
+                + 'add, so it belongs in a background job.';
         case KINDS.WAIT:
             return 'Pass a shorter timeout_ms, or read the job with job_output({ wait: false }) '
                 + 'between steps and decide again.';
@@ -577,8 +455,14 @@ export function apply(ctx, config) {
             if (logged >= LOG_LIMIT || now - lastLogAt < LOG_GAP_MS) {
                 suppressed += 1;
                 // If suppression has lasted a while, emit one summary so a
-                // long run of refusals is still visible in the log.
-                if (suppressed >= 8 && now - suppressedAt >= 5000) {
+                // long run of refusals is still visible in the log. The summary
+                // is a log line like any other: it shares the total cap and the
+                // gap, so it cannot write past LOG_LIMIT or wake the logger
+                // up inside the gap it is meant to respect.
+                if (suppressed >= 8 && now - suppressedAt >= 5000
+                    && logged < LOG_LIMIT && now - lastLogAt >= LOG_GAP_MS) {
+                    logged += 1;
+                    lastLogAt = now;
                     ctx.logger?.warn?.(`[dsh-sleep-guard] ${suppressed} refusal(s) not logged; last: ${reason}`);
                     suppressed = 0;
                     suppressedAt = now;
@@ -595,10 +479,12 @@ export function apply(ctx, config) {
             // A broken logger is not worth failing a tool call over.
         }
     };
-    // An agent that has been refused several times is usually rephrasing the same
-    // intent rather than changing the approach. Saying so is cheaper than another
-    // round of "a different command that blocks the same way", and it needs no
-    // judgement about the command itself.
+    // After several refusals the message says so, because a number is cheaper
+    // than another round of the same call. It states the count and nothing more:
+    // the guard sees one call and no context, so it cannot know whether the
+    // refusals were the same intent reworded or different intents, and telling
+    // the model to "change the approach rather than the wording" was a claim
+    // about its reasoning that the guard has no way to check.
     //
     // The count is per agent, not per mount: one mounted row serves every agent
     // in the process, so a single counter charged another agent's refusals to
@@ -620,28 +506,30 @@ export function apply(ctx, config) {
         const bucket = bucketOf(exec);
         bucket.refused += 1;
         return bucket.refused >= REPEAT_AT
-            ? ` This is refusal #${bucket.refused} in this session: rephrasing the same intent will keep `
-                + 'failing, so change the approach rather than the wording.'
+            ? ` This is refusal #${bucket.refused} for this agent in this session. `
+                + 'The guard sees only this one call: if these refusals share a cause, fix that '
+                + 'cause; if they do not, carry on with the next step.'
             : '';
     };
-    // Records a run and reports how many times the command has now run inside the
-    // window. Only reached for calls that are about to be allowed, so a refusal
-    // never advances the count: a refused command did not run, and letting it
-    // count would make the table grow from attempts rather than executions.
-    // Per agent for the same reason as the refusal count: two agents iterating on
-    // the same build must not be charged each other's repeats.
+    // Reports how many times the command has now run inside the window. Per agent
+    // for the same reason as the refusal count: two agents iterating on the same
+    // build must not be charged each other's repeats. The key also carries the
+    // tool and the working directory, so the same text in two directories is two
+    // commands rather than one that trips the limit early.
     const pollCounters = new WeakMap();
     const unscopedPoll = pollRepeat > 0 ? createPollCounter(pollRepeat, pollWindowMs) : () => 0;
     const countPoll = (exec, command, now) => {
         if (pollRepeat <= 0) return 0;
+        const workdir = typeof exec?.arguments?.workdir === 'string' ? exec.arguments.workdir : '';
+        const scope = `${typeof exec?.name === 'string' ? exec.name : ''}\u0000${workdir}`;
         const agent = exec?.agent;
-        if (agent === null || (typeof agent !== 'object' && typeof agent !== 'function')) return unscopedPoll(command, now);
+        if (agent === null || (typeof agent !== 'object' && typeof agent !== 'function')) return unscopedPoll(command, now, scope);
         let counter = pollCounters.get(agent);
         if (counter === undefined) {
             counter = createPollCounter(pollRepeat, pollWindowMs);
             pollCounters.set(agent, counter);
         }
-        return counter(command, now);
+        return counter(command, now, scope);
     };
     const guardDisposer = ctx.tools.guard((exec) => {
         try {
@@ -653,9 +541,15 @@ export function apply(ctx, config) {
             const waiting = waitReason(toolName, args, maxWaitMs);
             if (waiting !== null) {
                 note(waiting.reason);
+                // `wait_agent` waits for inbox input, not for a job, so the advice
+                // names only the ceiling it can shorten; `job_output` also has a
+                // non-blocking read to offer.
+                const advice = toolName === 'wait_agent'
+                    ? `Pass a timeout_ms of ${maxWaitMs} or less.`
+                    : `Pass a timeout_ms of ${maxWaitMs} or less, or read the job with `
+                        + 'job_output({ wait: false }) between steps and decide again.';
                 return `Refusing ${waiting.reason}: it would hold the whole turn. `
-                    + `Pass a timeout_ms of ${maxWaitMs} or less, or read the job with `
-                    + `job_output({ wait: false }) between steps and decide again.${countTail(exec)}`;
+                    + `${advice}${countTail(exec)}`;
             }
             if (!shellTools.has(toolName)) return undefined;
             // File contents are not part of this call; do not read or guess them.
@@ -665,31 +559,55 @@ export function apply(ctx, config) {
             if (scriptPathTools.has(toolName)
                 && typeof args.script_path === 'string' && args.script_path !== '') return undefined;
             const command = args.command;
-            // Two classes, exempted differently. A delay is excused by
-            // `run_in_background`, because the job returns at once. A command that
-            // waits for a person is not: a background job has no stdin, so it
-            // hangs, never settles, and never notifies. The text is prepared
-            // once and read by both finders.
+            // Two classes, exempted differently. A delay is excused by a real
+            // background job, because it returns at once. A command that waits for
+            // a person is not: a background job has no stdin, so it hangs, never
+            // settles, and never notifies. The text is prepared once and read by
+            // both finders.
             const text = prepare(command);
-            const interactive = text === null ? null : interactiveIn(text);
-            const backgrounded = args.run_in_background === true;
+            const backgrounded = runsInBackground(exec);
+            // A payload behind `bash -c` or inside `$(…)` is quoted text that will
+            // still run, so both classes read it from the text that kept its
+            // quotes. The interactive class is judged even in the background,
+            // since a background job has no stdin; the delay class only in the
+            // foreground, since a real background job returns at once.
+            const inner = nestedOf(command);
+            const interactive = text === null ? null : (interactiveIn(text) ?? (inner === '' ? null : interactiveIn(inner)));
             const blocking = interactive !== null
                 ? interactive
-                : (backgrounded || text === null ? null : blockingVerdict(text, minSeconds, process.platform));
+                : (backgrounded || text === null
+                    ? null
+                    : (blockingVerdict(text, minSeconds, process.platform)
+                        ?? (inner === '' ? null : blockingIn(inner, minSeconds, process.platform))));
             if (blocking !== null) {
                 note(blocking.reason);
-                const consequence = interactive !== null
-                    ? 'a background job has no stdin'
+                // The kind decides the wording, so the reason is printed as the
+                // rule wrote it. The interactive reason carries a marker prefix
+                // for the public `findInteractive`; that marker is not part of the
+                // sentence the model reads, so it is removed here and nowhere
+                // else. Reading `kind` instead of the text keeps the two apart.
+                const prompts = isInteractive(blocking);
+                // The consequence depends on where the call would run. A background
+                // job has no stdin, so the prompt is never answered and the job
+                // never settles; a foreground call has a terminal nobody is
+                // reading, which is the same wait by a different route.
+                const consequence = prompts
+                    ? (backgrounded
+                        ? 'a background job has no stdin, so the prompt is never answered and the job never settles'
+                        : 'it waits for a person at a terminal nobody is reading')
                     : 'it would hold the whole turn';
-                return `Refusing ${stripInteractivePrefix(blocking.reason)}: ${consequence}. `
+                const sentence = prompts
+                    ? blocking.reason.slice(INTERACTIVE_PREFIX.length)
+                    : blocking.reason;
+                return `Refusing ${sentence}: ${consequence}. `
                     + `${guidanceFor(blocking)}${countTail(exec)}`;
             }
             // Polling: the same check run over and over instead of waiting properly.
             // Counted for foreground calls only — a backgrounded command is not the
-            // shape this rule is about, and a refused command never ran, so it is
-            // not counted either (see below).
+            // shape this rule is about. A monotonic reading times the window, so a
+            // wall-clock adjustment cannot move it.
             if (pollRepeat > 0 && !backgrounded) {
-                const repeats = countPoll(exec, command, Date.now());
+                const repeats = countPoll(exec, command, performance.now());
                 if (repeats > pollRepeat) {
                     note(`a command repeated ${repeats} times in ${Math.round(pollWindowMs / 1000)}s`);
                     return `Refusing to run the same command ${repeats} times in `

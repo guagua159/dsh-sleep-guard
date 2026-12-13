@@ -3,17 +3,15 @@
  * real command behind `sudo -u root sleep 300` or `npx vite` is read.
  */
 
+// Only what another module actually reads is exported. `WRAPPERS`, `basename`,
+// `PACKAGE_MANAGERS`, `commandChain` and `hasArg` have callers outside this
+// file; the rest are private to the walk below, and exporting them invited
+// callers to reach past the chain instead of reading it.
 export {
     WRAPPERS,
-    WRAPPER_VALUE_OPTIONS,
-    MULTICALL,
-    LAUNCHERS,
-    LAUNCHER_VALUE_OPTIONS,
     PACKAGE_MANAGERS,
     basename,
-    skipWrapperOptions,
-    skipLauncherOptions,
-    stripAssignment,
+    commandChain,
     commandOf,
     hasArg,
 };
@@ -131,7 +129,33 @@ function stripAssignment(segment) {
  *   runs a command.
  */
 function commandOf(segment) {
+    const chain = commandChain(segment);
+    if (chain === null) return null;
+    const last = chain.at(-1);
+    return { word: last.word, args: last.args };
+}
+
+/**
+ * The commands a segment runs, outermost first, ending with the real one.
+ *
+ * A segment can name several commands in a row: `sudo -u root sleep 300` runs
+ * `sudo`, which runs `sleep`. Each step is one entry, with the wrapper word and
+ * the words left after its own options are stepped over.
+ *
+ * Both rule groups read this. The delay rules want the innermost command, which
+ * is the one that blocks; the interactive rules have to stop at the step that is
+ * itself prompting (`sudo` without `-n`) and read the command behind it only
+ * when that step declared it will not prompt. Keeping two walkers meant two
+ * wrapper tables, and they drifted: one treated `command -v sleep` as a lookup
+ * and the other as running `sleep`.
+ *
+ * @param {string} segment
+ * @returns {{ word: string, args: string[], index: number }[] | null} the chain,
+ *   or null when no step runs a command (`command -v sleep` only prints a path).
+ */
+function commandChain(segment) {
     const words = stripAssignment(segment).split(/\s+/u).filter(word => word !== '');
+    const chain = [];
     let i = 0;
     while (i < words.length) {
         const word = basename(words[i]);
@@ -141,18 +165,27 @@ function commandOf(segment) {
         if (WRAPPERS.has(word)) {
             const next = skipWrapperOptions(word, words, i + 1);
             if (next === null) return null;
+            chain.push({ word, args: words.slice(i + 1, next), index: i });
             i = next;
             continue;
         }
-        if (LAUNCHERS.has(word)) { i = skipLauncherOptions(words, i + 1); continue; }
+        if (LAUNCHERS.has(word)) {
+            const next = skipLauncherOptions(words, i + 1);
+            chain.push({ word, args: words.slice(i + 1, next), index: i });
+            i = next;
+            continue;
+        }
         if (PACKAGE_MANAGERS.has(word) && (words[i + 1] === 'dlx' || words[i + 1] === 'exec')) {
+            chain.push({ word, args: words.slice(i + 1, i + 2), index: i });
             i += 2;
             continue;
         }
         break;
     }
-    const raw = words[i] ?? '';
-    return { word: basename(raw), args: words.slice(i + 1) };
+    const raw = words[i];
+    if (raw === undefined) return chain.length === 0 ? null : chain;
+    chain.push({ word: basename(raw), args: words.slice(i + 1), index: i });
+    return chain;
 }
 
 /** Whether any argument matches one of the given patterns. */

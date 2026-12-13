@@ -19,8 +19,44 @@ export {
  */
 const WAIT_TOOLS = new Set(['wait_agent', 'job_output']);
 
-/** The timeout the host applies to a blocking wait that names none. */
-const DEFAULT_WAIT_MS = 30000;
+/**
+ * The ceiling each tool applies when a blocking wait names none.
+ *
+ * These are the shipped defaults of the host tools, not a fixed fact:
+ * `job_output` reads `waitTimeoutMs` and `maxWaitTimeoutMs` from its own config,
+ * so a profile that changes them waits longer or shorter than this judge
+ * assumes. The guard sees one call and no host configuration, so it judges the
+ * request against these defaults and a call that names no ceiling fails open.
+ */
+const DEFAULT_WAIT_MS = Object.freeze({ job_output: 30000, wait_agent: 30000 });
+
+/**
+ * The ceiling a blocking wait asks for, or the default when it names none.
+ *
+ * The two tools accept different values, and reading them with one rule was a
+ * real miss: `job_output` takes any positive finite number and waits for it,
+ * so a fractional ceiling above the limit was read as "no ceiling named" and
+ * allowed through to a wait the limit is meant to bound.
+ *
+ * @param {string} toolName
+ * @param {Record<string, unknown>} args
+ * @returns {number} the requested ceiling in milliseconds.
+ */
+function requestedCeiling(toolName, args) {
+    const timeout = args.timeout_ms;
+    if (typeof timeout !== 'number' || !Number.isFinite(timeout) || timeout <= 0) {
+        return DEFAULT_WAIT_MS[toolName] ?? 30000;
+    }
+    // `wait_agent` rejects anything that is not a safe integer in 10000–3600000,
+    // so a call outside that shape never waits and is left to the tool.
+    if (toolName === 'wait_agent') {
+        if (!Number.isSafeInteger(timeout) || timeout < 10000 || timeout > 3600000) return 0;
+        return timeout;
+    }
+    // `job_output` takes any positive finite number; the host also clamps it to
+    // its configured cap, which this judge cannot read.
+    return timeout;
+}
 
 /**
  * The reason a blocking wait is too long, if any.
@@ -47,12 +83,7 @@ function waitReason(toolName, args, maxWaitMs) {
     if (!WAIT_TOOLS.has(toolName)) return null;
     // `job_output` without `wait: true` reads what is already there and returns.
     if (toolName === 'job_output' && args.wait !== true) return null;
-    const requested = typeof args.timeout_ms === 'number'
-        && Number.isFinite(args.timeout_ms)
-        && Number.isInteger(args.timeout_ms)
-        && args.timeout_ms > 0
-        ? args.timeout_ms
-        : DEFAULT_WAIT_MS;
+    const requested = requestedCeiling(toolName, args);
     if (requested <= maxWaitMs) return null;
     return verdict(KINDS.WAIT, `a ${Math.round(requested / 1000)}s blocking wait`);
 }

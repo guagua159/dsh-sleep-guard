@@ -7,7 +7,7 @@
  * by `dropHereStrings`/`dropHeredocs` stay private to it.
  */
 
-import { WRAPPERS } from './parse.js';
+import { WRAPPERS, basename } from './parse.js';
 
 export {
     MAX_SCAN_CHARS,
@@ -20,24 +20,6 @@ export {
     segments,
 };
 
-/**
- * The text nested commands are extracted from.
- *
- * A payload inside quotes is data to every other pass — `echo "sleep 240"` must
- * not be read as a sleep — but a payload behind `bash -c` or inside `$(…)` is a
- * command that will run. Running the extraction on the quote-stripped text lost
- * every quoted payload, so `bash -c "vim notes.txt"` and `echo "$(sleep 20)"`
- * were allowed.
- *
- * Heredoc and here-string bodies, comments and redirections are already gone by
- * the time this is called; quotes are what it needs to keep.
- *
- * @param {string} scoped - the command, cut at {@link MAX_SCAN_CHARS}.
- * @returns {string} the same text with quoted passages left intact.
- */
-export function nestedText(scoped) {
-    return scoped;
-}
 
 /**
  * Longest command line analyzed in full.
@@ -334,6 +316,12 @@ function dropRedirections(text) {
         // Descriptor duplications carry no target.
         .replace(/\d*>&\d*/gu, ' ')
         .replace(/<\d*&/gu, ' ')
+        // Input redirections (`< file`, `0< file`) are removed with their
+        // target too: `sleep 30 < /dev/null` still waits 30 seconds. `<<`
+        // opens a heredoc (already blanked), `<(…)` is a process substitution
+        // and `<#` opens a PowerShell block comment; none is touched. Output
+        // redirections follow.
+        .replace(/(^|\s)\d*<(?!<|\(|#)\s*\S+/gu, '$1 ')
         // Everything else redirects to a file or a variable, and the target is
         // dropped with the operator: `sleep 300 &> out.log` waits five minutes
         // just as `sleep 300 > out.log` does. `&&` is not a redirect — the
@@ -424,6 +412,73 @@ function dropComments(text) {
 }
 
 /**
+ * The text with single-quoted passages blanked out.
+ *
+ * A shell does not expand `$(...)` or backticks inside single quotes, so
+ * `echo '$(sleep 30)'` runs no sleep. `stripQuoted` keeps one-word quoted
+ * values for the ordinary detectors; the substitution pass must instead look
+ * at the text the shell would really expand. Double-quoted passages stay.
+ *
+ * @param {string} text
+ * @returns {string}
+ */
+function withoutSingleQuoted(text) {
+    let out = '';
+    let i = 0;
+    while (i < text.length) {
+        if (text[i] !== "'") {
+            out += text[i];
+            i += 1;
+            continue;
+        }
+        const closing = text.indexOf("'", i + 1);
+        if (closing < 0) {
+            out += text.slice(i);
+            break;
+        }
+        out += ' '.repeat(closing - i + 1);
+        i = closing + 1;
+    }
+    return out;
+}
+
+/**
+ * The segments of a raw command line, split on separators outside quotes.
+ *
+ * `segments()` runs on quote-stripped text and may split anywhere; the runner
+ * payload pass needs the quoted segment in one piece so its closing quote is
+ * still there. An unpaired quote keeps the rest in one segment, as the shell
+ * does.
+ *
+ * @param {string} text
+ * @returns {{ text: string }[]}
+ */
+function quotedSegments(text) {
+    const out = [];
+    let start = 0;
+    let quote = '';
+    for (let i = 0; i < text.length; i += 1) {
+        const char = text[i];
+        if (quote !== '') {
+            if (char === quote) quote = '';
+            continue;
+        }
+        if (char === '"' || char === "'") {
+            quote = char;
+            continue;
+        }
+        if (char === ';' || char === '|' || char === '&' || char === '\r' || char === '\n') {
+            const body = text.slice(start, i).trim();
+            if (body !== '') out.push({ text: body });
+            start = i + 1;
+        }
+    }
+    const tail = text.slice(start).trim();
+    if (tail !== '') out.push({ text: tail });
+    return out;
+}
+
+/**
  * Shell command substitutions (`$(...)`, backticks) and `sh -c` / `bash -c`
  * payloads hide a blocking command inside what is otherwise a safe outer
  * command. Extract the inner text so the ordinary detectors can see it.
@@ -439,11 +494,16 @@ function nestedCommands(text, depth = 0) {
     if (depth >= 3 || text.length > 65536) return '';
     const found = [];
     // $( ... ) with balanced parentheses (one nesting level inside is enough).
-    for (const match of text.matchAll(/\$\(([^()]*)\)/gu)) {
+    // A single-quoted passage is literal text in a shell: `echo '$(sleep 30)'`
+    // runs no sleep. The bracket is scanned from the text with single-quoted
+    // spans blanked out, so only a substitution the shell would really run is
+    // read. Double quotes are kept, because `echo "$(sleep 30)"` does run it.
+    const substitutionText = withoutSingleQuoted(text);
+    for (const match of substitutionText.matchAll(/\$\(([^()]*)\)/gu)) {
         found.push(match[1]);
     }
     // Backticks: only pairs on the same line; a lone backtick stays literal.
-    for (const match of text.matchAll(/`([^`\n]+)`/gu)) {
+    for (const match of substitutionText.matchAll(/`([^`\n]+)`/gu)) {
         found.push(match[1]);
     }
     // `sh|bash|dash|zsh|ksh -c <payload>` / `pwsh -Command <payload>`.
@@ -455,8 +515,8 @@ function nestedCommands(text, depth = 0) {
     // verb must be the segment's command word, after any wrappers.
     //
     // The payload itself may be quoted or bare. When it is quoted the text still
-    // holds the quotes (this pass runs on the raw text, see `nestedText`), so the
-    // quoted form is read first; the bare form takes the next word up to a shell
+    // holds the quotes (this pass runs on the raw command text), so the quoted
+    // form is read first; the bare form takes the next word up to a shell
     // separator, which is `bash -c sleep 30`.
     //
     // A regex cannot express "the first word of the segment": a lazy prefix
@@ -464,14 +524,35 @@ function nestedCommands(text, depth = 0) {
     // segment is split into words and the runner has to be the command word —
     // the first word that is not a `VAR=value` prefix or a known wrapper.
     const RUNNERS = new Set(['sh', 'bash', 'dash', 'zsh', 'ksh', 'pwsh', 'powershell']);
-    for (const { text: segment } of segments(text)) {
-        const words = segment.split(/\s+/u).filter(word => word !== '');
+    // A payload may hold its own separators: `bash -c 'sleep 30; echo hi'`.
+    // `segments()` splits on them inside the quoted passage and leaves the
+    // payload without its closing quote, so the quoted payload was never read.
+    // Split only on separators outside quotes here.
+    for (const { text: segment } of quotedSegments(text)) {
+        // Keep line breaks inside a quoted payload: `bash -c 'sleep 30\necho hi'`
+        // uses the newline as a command separator, and joining words with spaces
+        // would turn `sleep 30` + `echo hi` into one sleep with three operands.
+        const words = segment.split(/[ \t]+/u).filter(word => word !== '');
         let at = 0;
         while (at < words.length && (/^[A-Za-z_][A-Za-z0-9_]*=/u.test(words[at])
             || WRAPPERS.has(words[at].toLowerCase()))) at += 1;
-        if (at >= words.length || !RUNNERS.has(words[at].toLowerCase())) continue;
-        if (words[at + 1] !== '-c' && words[at + 1]?.toLowerCase() !== '-command') continue;
-        const payload = words.slice(at + 2).join(' ');
+        // A runner is usually named by a bare word, but `/bin/bash` and
+        // `C:\Program Files\Git\bin\bash.exe` run the same way.
+        if (at >= words.length || !RUNNERS.has(basename(words[at]))) continue;
+        // The payload option is not always the next word: `bash -l -c ...`,
+        // `bash -lc ...` and `pwsh -NoProfile -Command ...` all put options
+        // before it. Step over the runner's own options to reach -c/-command.
+        let payloadAt = -1;
+        for (let i = at + 1; i < words.length; i += 1) {
+            const option = words[i].toLowerCase();
+            if (option === '-c' || option === '-command' || /^-[a-z]*c$/u.test(option)) {
+                payloadAt = i + 1;
+                break;
+            }
+            if (!option.startsWith('-')) break;
+        }
+        if (payloadAt < 0) continue;
+        const payload = words.slice(payloadAt).join(' ');
         if (payload === '') continue;
         const quoted = /^(?:"([^"]*)"|'([^']*)')/u.exec(payload);
         found.push(quoted === null ? payload : (quoted[1] ?? quoted[2] ?? ''));

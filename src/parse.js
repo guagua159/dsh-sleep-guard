@@ -14,6 +14,9 @@ export {
     commandChain,
     commandOf,
     hasArg,
+    firstOperand,
+    ownOptions,
+    positionals,
 };
 
 /** Words that may precede the real command in a segment. */
@@ -43,6 +46,49 @@ const LAUNCHER_VALUE_OPTIONS = new Set(['-p', '--package', '-c', '--call']);
 /** Package managers, whose `dlx`/`exec` subcommand runs another command. */
 const PACKAGE_MANAGERS = new Set(['npm', 'pnpm', 'yarn', 'bun']);
 
+/**
+ * Index of the first word that is neither an option nor the value of one.
+ *
+ * Shared by every CLI reader in this package: an option that takes a separate
+ * value (`pnpm -C app dev`, `docker -H tcp://x run`) must consume that value, or
+ * it is read as a subcommand / script name. Joined forms (`--opt=value`) need
+ * no table entry.
+ *
+ * @param {string[]} words
+ * @param {Set<string>} valueOptions
+ * @returns {number}
+ */
+function firstOperand(words, valueOptions) {
+    for (let i = 0; i < words.length; i += 1) {
+        const word = words[i];
+        if (!word.startsWith('-')) return i;
+        if (word === '--') return i + 1;
+        if (valueOptions.has(word) && i + 1 < words.length) i += 1;
+    }
+    return words.length;
+}
+
+/** The words before the first operand, the values of value options excluded. */
+function ownOptions(words, valueOptions) {
+    const own = [];
+    for (let i = 0; i < words.length; i += 1) {
+        const word = words[i];
+        if (!word.startsWith('-')) break;
+        own.push(word);
+        if (valueOptions.has(word) && i + 1 < words.length) i += 1;
+    }
+    return own;
+}
+
+/** Positional (non-option) words, skipping the values of value options. */
+function positionals(words, valueOptions) {
+    const out = [];
+    for (let i = firstOperand(words, valueOptions); i < words.length; i += 1) {
+        const word = words[i];
+        if (!word.startsWith('-')) out.push(word);
+    }
+    return out;
+}
 /** The basename of a path-like word, without a Windows executable suffix. */
 function basename(word) {
     const base = word.split(/[\\/]/u).pop() ?? '';

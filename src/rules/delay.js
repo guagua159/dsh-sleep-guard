@@ -3,7 +3,7 @@
  * dev servers, and loops whose sleeps add up to a hold.
  */
 
-import { PACKAGE_MANAGERS, hasArg } from '../parse.js';
+import { PACKAGE_MANAGERS, hasArg, positionals } from '../parse.js';
 import { SHORT_CIRCUIT, KINDS, verdict } from './shared.js';
 import { formatSeconds } from '../format.js';
 
@@ -12,6 +12,7 @@ import { formatSeconds } from '../format.js';
 // modules import.
 export {
     sleepSeconds,
+    startSleepSeconds,
     pingBounded,
     unboundedProcessWait,
     unboundedWaitForExit,
@@ -44,18 +45,43 @@ function toSeconds(text) {
 }
 
 /**
- * The foreground delay a `sleep` / `Start-Sleep` invocation asks for.
+ * The foreground delay a POSIX `sleep` invocation asks for.
  *
- * Handles the flag form (`-Seconds 60`, `-Milliseconds:30000`, the `-s` / `-m`
- * prefixes PowerShell allows) and the positional form (`Start-Sleep 60`). GNU
- * sleep also accepts several operands and waits for their sum (`sleep 12 12`
+ * GNU sleep accepts several operands and waits for their sum (`sleep 12 12`
  * is 24 s), so every literal operand is accumulated. A non-literal argument
- * such as `$t` is not evaluated, which fails open.
+ * such as `$t` is not evaluated, and an unknown operand ends the sum: POSIX
+ * sleep has no other parameters, so failing open is safer than guessing.
  *
  * @param {string[]} args
  * @returns {number | null} seconds, or null when no literal delay is present.
  */
 function sleepSeconds(args) {
+    let total = 0;
+    let found = false;
+    for (const token of args) {
+        if (token.startsWith('-')) continue; // unrelated flag, fail open on its intent
+        const seconds = toSeconds(token);
+        if (seconds === null) return null;
+        total += seconds;
+        found = true;
+    }
+    return found ? total : null;
+}
+
+/**
+ * The foreground delay a PowerShell `Start-Sleep` / `sleep` alias asks for.
+ *
+ * Handles the flag form (`-Seconds 60`, `-Milliseconds:30000`, the `-s` / `-m`
+ * prefixes PowerShell allows), the positional form (`Start-Sleep 60`) and the
+ * other parameters (`-ErrorAction Stop`, `-Verbose`): their values are not
+ * duration operands, so unknown words are skipped rather than ending the sum.
+ * Kept separate from {@link sleepSeconds} because the two syntaxes disagree
+ * exactly there — a shared `lenient` switch hid which caller got which rule.
+ *
+ * @param {string[]} args
+ * @returns {number | null} seconds, or null when no literal delay is present.
+ */
+function startSleepSeconds(args) {
     let total = 0;
     let found = false;
     for (let i = 0; i < args.length; i += 1) {
@@ -74,9 +100,9 @@ function sleepSeconds(args) {
             break;
         }
         if (matched) continue;
-        if (token.startsWith('-')) continue; // unrelated flag, fail open on its intent
+        if (token.startsWith('-')) continue; // unrelated parameter, fail open on its intent
         const seconds = toSeconds(token);
-        if (seconds === null) return null;
+        if (seconds === null) continue; // another parameter value, not a duration
         total += seconds;
         found = true;
     }
@@ -137,6 +163,9 @@ function pingHasCount(args) {
  */
 function pingBounded(args, platform) {
     if (hasArg(args, [/^--?h(?:elp)?$/u, /^--version$/u, /^-V$/u, /^-\?$/u])) return true;
+    // Windows `ping -t` followed by a count still pings until interrupted:
+    // `-n` limits how many echoes are sent, not whether `-t` stops.
+    if (platform === 'win32' && args.includes('-t')) return false;
     if (pingHasCount(args)) return true;
     return platform === 'win32' && !args.includes('-t');
 }
@@ -184,7 +213,21 @@ function unboundedProcessWait(word, args) {
         // There is no `-Timeout` to add: `Get-Command Start-Process` lists no
         // such parameter, so a `-Timeout` here is a typo PowerShell rejects, not
         // a bound.
-        return hasFlag('Wait');
+        // `-Wait` inside `-ArgumentList` / `-Args` is text for the child
+        // process, not a Start-Process switch; skip that value.
+        const own = [];
+        for (let i = 0; i < args.length; i += 1) {
+            const arg = args[i];
+            if (/^-(?:ArgumentList|Args)$/iu.test(arg)) { i += 1; continue; }
+            own.push(arg);
+        }
+        const waiting = own.some(arg => {
+            const match = /^-Wait(?::(\S+))?$/iu.exec(arg);
+            if (match === null) return false;
+            const value = match[1];
+            return value === undefined || !/^(?:\$false|0|false)$/iu.test(value);
+        });
+        return waiting;
     }
     if (word === 'wait-process' || word === 'wait-job') {
         // `-Timeout` bounds the wait; without it the cmdlet waits forever.
@@ -234,6 +277,18 @@ const DEV_SCRIPTS = new Set(['start', 'dev', 'serve', 'watch']);
 /** `vite` subcommands that build and exit. */
 const VITE_ONE_SHOT = new Set(['build', 'optimize']);
 
+/** Vite CLI options that consume the following word as their value. */
+const VITE_VALUE_OPTIONS = new Set(['--config', '-c', '--base', '--host', '--port', '--open', '--logLevel', '--mode', '--outDir', '--assetsDir', '--minify', '--sourcemap', '--watch', '--filter', '--debug']);
+
+/** Package-manager options that consume the following word as their value. */
+const PM_VALUE_OPTIONS = new Map([
+    ['npm', new Set(['--prefix', '--workspace', '--workspaces', '-w', '--registry', '--loglevel', '--userconfig', '--cache', '--omit', '--include', '--tag', '--access', '--token', '--otp', '--before', '--save-prefix', '--script-shell', '--location'])],
+    ['pnpm', new Set(['-C', '--dir', '--filter', '-F', '--filter-prod', '--registry', '--store-dir', '--workspace-concurrency', '--reporter', '--config', '--lockfile-dir'])],
+    ['yarn', new Set(['--cwd', '--modules-folder', '--cache-folder', '--registry', '--mutex', '--network-concurrency'])],
+    ['bun', new Set(['--cwd', '--filter', '-F'])],
+]);
+
+
 /**
  * Whether a command starts a dev server that never returns on its own.
  *
@@ -249,7 +304,9 @@ function devServerReason(word, args) {
     // check comes first for every tool here, as the README says of all of them.
     if (hasArg(args, SHORT_CIRCUIT)) return null;
     if (word === 'vite') {
-        const sub = args.find(arg => !arg.startsWith('-')) ?? '';
+        // `vite --config vite.config.ts build` is a build, not a server: the
+        // value of --config is not a subcommand. Consume the value options.
+        const sub = positionals(args, VITE_VALUE_OPTIONS)[0] ?? '';
         return VITE_ONE_SHOT.has(sub) ? null : server;
     }
     if (word === 'nodemon') {
@@ -259,7 +316,10 @@ function devServerReason(word, args) {
         return args.includes('serve') ? server : null;
     }
     if (PACKAGE_MANAGERS.has(word)) {
-        const positional = args.filter(arg => !arg.startsWith('-'));
+        // Package-manager global options take values (`pnpm -C app dev`, `npm
+        // --prefix web run dev`, `yarn --cwd web dev`); skip the value, or the
+        // directory/name was read as the script and the dev server was missed.
+        const positional = positionals(args, PM_VALUE_OPTIONS.get(word) ?? new Set());
         const first = positional[0] ?? '';
         const script = first === 'run' || first === 'run-script' ? positional[1] ?? '' : first;
         return DEV_SCRIPTS.has(script) ? server : null;
@@ -276,7 +336,7 @@ function devServerReason(word, args) {
  * `grep Start-Sleep src/`) is not in command position and stays allowed, while
  * `Start-Sleep 30`, `ls; Start-Sleep 30` and `$out = Start-Sleep 30` are.
  */
-const START_SLEEP = /\bStart-Sleep(?=\s|$)([^\n;|&}]*)/giu;
+const START_SLEEP = /\bStart-Sleep(?=\s|$)([^\n;|&})]*)/giu;
 
 /**
  * Whether the word starting at `index` is in command position.
@@ -295,10 +355,10 @@ function inCommandPosition(text, index) {
     // characters. Slicing from the start of the text made a line of many
     // `Start-Sleep` mentions scan its own length once per mention: 65 KiB of them
     // cost about 77 ms.
-    const before = (index >= 40 ? text.slice(index - 40, index) : text.slice(0, index)).replace(/\s+$/u, '');
+    const before = (index >= 128 ? text.slice(index - 128, index) : text.slice(0, index)).replace(/\s+$/u, '');
     if (before === '') return true;
     if (/[;&|({\n]$/u.test(before)) return true;
-    return /\$\w+\s*=\s*$/u.test(before);
+    return /\$[\w.:]+\s*=\s*$/u.test(before);
 }
 
 /**
@@ -329,7 +389,10 @@ const LOOP_BODY_CHARS = 16384;
  * command is still refused, because a loop whose sleep is already over the
  * threshold blocks at least that long per pass.
  */
-const LOOP_WORD = /\b(?:for|while|until|do|done)\b/giu;
+// Lower-case only: `DONE` in `until grep -q DONE log; do ... done` is an
+// argument to grep, not the end of a loop. The old case-insensitive scan read
+// it as `done` and dropped the whole loop.
+const LOOP_WORD = /\b(?:for|while|until|do|done)\b/gu;
 
 /** Loop heads the loop pass may scan before the rest of the text is skipped. */
 const LOOP_HEAD_BUDGET = 64;
@@ -337,17 +400,15 @@ const LOOP_HEAD_BUDGET = 64;
 /**
  * The `for`/`while`/`until` → `do` → `done` loops in the text, in head order.
  *
- * One pass collects every loop keyword; a second walks them with pointers that
- * only move forward, so a head never rescans a body window it already looked
- * at. That bound is the point: the earlier pass matched the same shape with a
- * lazy body regex, so every `do` candidate whose window held no `done` started
- * the body search again — about 1.8 s of synchronous work for a 21 KB sample
- * with many candidates and a far `done`.
+ * One pass collects every loop keyword. A second pass pairs each `do` with its
+ * matching `done` by nesting depth (a stack), so an inner loop's `done` no
+ * longer ends the outer body: `for i in $(seq 1 40); do for f in a b; do echo
+ * $f; done; sleep 30; done` keeps its 30 s sleep inside the outer body. The old
+ * scanner paired a head with the first later `done`, so everything after an
+ * inner `done` was lost and the outer iteration count was never applied.
  *
- * A head is paired with the first `do` that has a `done` inside its body window,
- * which is the pairing the regex settled on; a candidate without one is skipped
- * rather than rescanned. Only the first {@link LOOP_HEAD_BUDGET} heads are
- * considered, as before.
+ * The stack is bounded by a depth and head budget; an unbalanced head or `done`
+ * is skipped rather than guessed at (fail open).
  *
  * @param {string} text - quote-stripped, heredoc-free command text.
  * @returns {Generator<{ word: string, header: string, body: string }>} the head
@@ -362,55 +423,52 @@ function* loopPassages(text) {
             end: match.index + match[0].length,
         });
     }
-    // The budget counts every head in the text, whether or not a loop swallows it.
+    // pairs: { headIndex, doIndex, doneIndex } collected while scanning with a
+    // stack of open loops. `do` opens the current loop's body; `done` closes the
+    // most recently opened `do`. A head keyword inside a body is pushed as soon
+    // as it is seen, so nesting comes for free.
+    const pairs = [];
+    const open = [];
     let heads = 0;
-    let limit = text.length;
-    for (const token of words) {
-        if (token.word === 'do' || token.word === 'done') continue;
-        heads += 1;
-        if (heads > LOOP_HEAD_BUDGET) {
-            limit = token.at;
-            break;
+    for (let idx = 0; idx < words.length; idx += 1) {
+        const token = words[idx];
+        if (token.word === 'for' || token.word === 'while' || token.word === 'until') {
+            heads += 1;
+            if (heads > LOOP_HEAD_BUDGET) break;
+            open.push({ headIndex: idx, doIndex: -1 });
+            continue;
+        }
+        if (token.word === 'do') {
+            // The innermost head without a `do` yet takes this body opener.
+            for (let k = open.length - 1; k >= 0; k -= 1) {
+                if (open[k].doIndex < 0) { open[k].doIndex = idx; break; }
+            }
+            continue;
+        }
+        if (token.word === 'done') {
+            while (open.length > 0) {
+                const loop = open.pop();
+                if (loop.doIndex >= 0) {
+                    pairs.push({ ...loop, doneIndex: idx });
+                    break;
+                }
+            }
         }
     }
-    let i = 0;
-    while (i < words.length) {
-        const head = words[i];
-        if (head.word === 'do' || head.word === 'done' || head.at >= limit) {
-            i += 1;
-            continue;
-        }
-        let candidate = i + 1;
-        while (candidate < words.length && words[candidate].word !== 'do') candidate += 1;
-        // The first `done` at or after the current candidate; it only moves forward.
-        let done = -1;
-        let end = -1;
-        for (;;) {
-            if (candidate >= words.length || words[candidate].at - head.end > LOOP_HEADER_CHARS) break;
-            if (done < candidate + 1) {
-                done = candidate + 1;
-                while (done < words.length && words[done].word !== 'done') done += 1;
-            }
-            if (done < words.length
-                && words[done].at < limit
-                && words[done].at - words[candidate].end <= LOOP_BODY_CHARS) {
-                end = done;
-                break;
-            }
-            let next = candidate + 1;
-            while (next < words.length && words[next].word !== 'do') next += 1;
-            candidate = next;
-        }
-        if (end < 0) {
-            i += 1;
-            continue;
-        }
+    pairs.sort((a, b) => a.headIndex - b.headIndex);
+    for (const pair of pairs) {
+        const head = words[pair.headIndex];
+        const doToken = words[pair.doIndex];
+        const done = words[pair.doneIndex];
+        if (doToken.at - head.end > LOOP_HEADER_CHARS) continue;
+        if (done.at - doToken.end > LOOP_BODY_CHARS) continue;
         yield {
             word: head.word,
-            header: text.slice(head.end, words[candidate].at),
-            body: text.slice(words[candidate].end, words[end].at),
+            header: text.slice(head.end, doToken.at),
+            body: text.slice(doToken.end, done.at),
+            bodyStart: doToken.end,
+            bodyEnd: done.at,
         };
-        i = end + 1;
     }
 }
 
@@ -458,6 +516,15 @@ function loopIterations(header) {
     if (counted !== null) return Number(counted[1]);
     const list = /\bin\s+([\s\S]*)$/iu.exec(header);
     if (list === null) return 1;
+    // Bash brace ranges: `for i in {1..40}` runs 40 times. One word is not one
+    // pass; read the endpoints and the optional step (negative steps count down).
+    const range = /\{\s*(-?\d+)\.\.(-?\d+)(?:\.\.(-?\d+))?\s*\}/u.exec(list[1]);
+    if (range !== null) {
+        const from = Number(range[1]);
+        const to = Number(range[2]);
+        const step = range[3] === undefined ? (from <= to ? 1 : -1) : Number(range[3]);
+        if (step !== 0) return Math.max(1, Math.floor(Math.abs(to - from) / Math.abs(step)) + 1);
+    }
     // The text is already quote-stripped, so every quoted item is the one
     // placeholder word `quoted` and a plain word count is exact.
     const words = (list[1].match(/\S+/gu) ?? [])
@@ -526,8 +593,10 @@ function sleepTotal(text, waits = false) {
  *
  * Only the sleep is counted. Everything else in the body is assumed to cost
  * nothing, which makes the figure a lower bound and keeps the estimate from
- * inventing time it cannot see. A nested loop is matched by the outer one and
- * its body sleeps are summed, which errs toward refusing a genuinely long call.
+ * inventing time it cannot see. A nested loop is counted innermost-first, its
+ * own total multiplied into the outer loop's per-pass cost, so each sleep is
+ * multiplied by every enclosing iteration count exactly once (loopPassages
+ * pairs `do`/`done` by depth and loopReason masks nested bodies).
  *
  * @param {string} text - quote-stripped, heredoc-free command text.
  * @param {number} minSeconds - shortest foreground hold worth refusing.
@@ -540,29 +609,48 @@ function loopReason(text, minSeconds) {
     // treated as not a loop, which fails open.
     if (!text.includes('done')) return null;
     if (!/\b(?:for|while|until)\b/iu.test(text)) return null;
-    for (const { word, header, body } of loopPassages(text)) {
+    // Innermost/earliest loop first. Once a loop has its own verdict the outer
+    // loop containing it would otherwise double-count the same sleep text.
+    const loops = [...loopPassages(text)];
+    // Innermost first: a nested loop's total becomes part of the outer loop's
+    // per-pass cost, so `for 2 x for 2 x sleep 5` is 20 s (2 x (2 x 5)), not 10.
+    const subtotal = new Array(loops.length).fill(null);
+    for (let i = loops.length - 1; i >= 0; i -= 1) {
+        const { word, header, body, bodyStart, bodyEnd } = loops[i];
         // `until COND` runs the body only while COND fails, so `until true` never
         // runs it at all. Reading the header the way `while` is read refused a
         // loop that does nothing.
         const unbounded = word === 'while' && UNBOUNDED_LOOP.test(header)
             && !LOOP_BODY_BREAK.test(body);
         if (unbounded) return verdict(KINDS.LOOP, 'a `while true` loop that never returns');
+        if (word === 'until' && UNBOUNDED_LOOP.test(header)) continue;
         // `sleep 30 &` returns at once — unless the body waits for it.
         const waits = LOOP_BODY_WAIT.test(body);
-        const inBody = sleepTotal(body, waits);
-        const inHeader = sleepTotal(header, waits);
-        // The condition runs once per pass as well: `while sleep 60; do sleep 60;
-        // done` waits two minutes per pass, and reading only one of the two
-        // halves halved the estimate. A header with no sleep of its own adds
-        // nothing, which is the common case.
-        const perPass = (inBody ?? 0) + (inHeader ?? 0);
+        // A nested loop's sleep text is part of the outer body too. Blank the
+        // nested loop spans out of this body before summing, so each sleep is
+        // multiplied by the nested loop's own iteration count, not by the outer
+        // count as well (`for 2 x for 2 x sleep 5` must not read as 4 x 10).
+        let maskedBody = body;
+        for (let j = 0; j < loops.length; j += 1) {
+            if (j === i) continue;
+            const inner = loops[j];
+            if (inner.bodyStart >= bodyStart && inner.bodyEnd <= bodyEnd) {
+                const from = inner.bodyStart - bodyStart;
+                const to = inner.bodyEnd - bodyStart;
+                maskedBody = maskedBody.slice(0, from) + ' '.repeat(to - from) + maskedBody.slice(to);
+            }
+        }
+        let nestedTotal = 0;
+        for (let j = i + 1; j < loops.length; j += 1) {
+            if (loops[j].bodyStart >= bodyStart && loops[j].bodyEnd <= bodyEnd) {
+                nestedTotal += subtotal[j] ?? 0;
+            }
+        }
+        const perPass = (sleepTotal(maskedBody, waits) ?? 0) + (sleepTotal(header, waits) ?? 0) + nestedTotal;
         if (perPass === 0) continue;
-        // `until true` checks the condition, finds it true, and leaves without
-        // running the body — so neither the body nor the condition's own sleep
-        // ever runs. Any other header counts its iterations as written.
-        if (word === 'until' && UNBOUNDED_LOOP.test(header)) continue;
         const iterations = loopIterations(header);
         const total = perPass * iterations;
+        subtotal[i] = total;
         if (total < minSeconds) continue;
         return verdict(KINDS.LOOP, iterations > 1
             ? `a loop holding ${formatSeconds(total)} in the foreground (${iterations} x ${formatSeconds(perPass)})`

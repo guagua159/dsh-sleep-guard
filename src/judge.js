@@ -12,11 +12,11 @@
  * and the two public finders that wrap them.
  */
 
-import { MAX_SCAN_CHARS, dropHereStrings, dropHeredocs, stripQuoted, dropRedirections, dropComments, nestedCommands, nestedText, segments } from './text.js';
+import { MAX_SCAN_CHARS, dropHereStrings, dropHeredocs, stripQuoted, dropRedirections, dropComments, nestedCommands, segments } from './text.js';
 import { commandOf, hasArg } from './parse.js';
 import { formatSeconds } from './format.js';
 import { FOLLOW, SHORT_CIRCUIT, KINDS, verdict } from './rules/shared.js';
-import { sleepSeconds, pingBounded, unboundedProcessWait, unboundedWaitForExit, devServerReason, START_SLEEP, inCommandPosition, loopReason } from './rules/delay.js';
+import { sleepSeconds, startSleepSeconds, pingBounded, unboundedProcessWait, unboundedWaitForExit, devServerReason, START_SLEEP, inCommandPosition, loopReason } from './rules/delay.js';
 import { interactiveReason } from './rules/interactive.js';
 
 /** Shortest foreground delay worth refusing, in seconds. */
@@ -57,7 +57,6 @@ export {
     prepare,
     interactiveIn,
     blockingIn,
-    blockingVerdict,
     nestedOf,
 };
 
@@ -163,7 +162,7 @@ function interactiveIn(text) {
  */
 export function findBlocking(command, minSeconds = MIN_SECONDS, platform = process.platform) {
     const text = prepare(command);
-    let found = text === null ? null : blockingVerdict(text, minSeconds, platform);
+    let found = text === null ? null : blockingIn(text, minSeconds, platform);
     // Same reason as in `findInteractive`: the quoted payload is a command, so it
     // is read from the text that kept its quotes.
     if (found === null) {
@@ -173,16 +172,6 @@ export function findBlocking(command, minSeconds = MIN_SECONDS, platform = proce
     return found === null ? null : found.reason;
 }
 
-/**
- * Judge prepared text, including nested commands (`$(sleep 30)`, `bash -c
- * 'sleep 30'`) that hide a delay from the outer command's segments.
- */
-function blockingVerdict(text, minSeconds, platform) {
-    // The prepared text has lost its quotes, so it cannot show a quoted payload;
-    // `findBlocking` and the guard read those from `nestedOf` instead. What is
-    // left here is the unquoted form, which this text can still show.
-    return blockingIn(text, minSeconds, platform);
-}
 
 /**
  * The nested commands of the raw command line, if it has any.
@@ -197,8 +186,13 @@ function blockingVerdict(text, minSeconds, platform) {
  */
 function nestedOf(command) {
     if (typeof command !== 'string' || command === '') return '';
+    // A nested payload can only come from a substitution (`$`, backticks) or a
+    // runner's payload option (`-c`, `-lc`, `-Command`). Every other command
+    // used to pay a second full preprocessing pass (here-strings, heredocs,
+    // redirections, comments) for an answer this gate rules out in one scan.
+    if (!/[$`]|(?:^|\s)-{1,2}[a-z-]*c(?:ommand)?\b/iu.test(command)) return '';
     const scoped = command.length > MAX_SCAN_CHARS ? command.slice(0, MAX_SCAN_CHARS) : command;
-    const text = dropComments(dropRedirections(dropHeredocs(dropHereStrings(nestedText(scoped)))));
+    const text = dropComments(dropRedirections(dropHeredocs(dropHereStrings(scoped))));
     return nestedCommands(text);
 }
 
@@ -222,9 +216,12 @@ function blockingIn(text, minSeconds, platform = process.platform) {
     for (const match of text.matchAll(START_SLEEP)) {
         if (!inCommandPosition(text, match.index)) continue;
         const at = match.index ?? 0;
-        if (parts.some(part => part.background && at >= part.start && at < part.end)) continue;
+        // Binary search the segment that contains this match: `parts.some` over
+        // every segment for every match was O(matches × segments) (~62 ms for a
+        // 60 KB blob of Start-Sleep commands).
+        if (backgroundAt(parts, at)) continue;
         const args = (match[1] ?? '').split(/\s+/u).filter(word => word !== '');
-        const seconds = sleepSeconds(args);
+        const seconds = startSleepSeconds(args);
         if (seconds !== null && seconds >= minSeconds) return verdict(KINDS.SLEEP, `a ${formatSeconds(seconds)} foreground sleep`);
     }
 
@@ -290,7 +287,7 @@ function blockingIn(text, minSeconds, platform = process.platform) {
 
         // POSIX `sleep` and the PowerShell `Sleep` alias.
         if (word === 'sleep' || word === 'start-sleep') {
-            const seconds = sleepSeconds(args);
+            const seconds = word === 'sleep' ? sleepSeconds(args) : startSleepSeconds(args);
             if (seconds !== null && seconds >= minSeconds) return verdict(KINDS.SLEEP, `a ${formatSeconds(seconds)} foreground sleep`);
             continue;
         }
@@ -339,4 +336,26 @@ function blockingIn(text, minSeconds, platform = process.platform) {
         }
     }
     return null;
+}
+
+/**
+ * Whether the character offset `at` lies inside a backgrounded segment.
+ *
+ * `segments()` returns its parts in ascending `start` order, so one binary
+ * search per whole-text match replaces an O(matches × segments) scan.
+ *
+ * @param {{ start: number, end: number, background: boolean }[]} parts
+ * @param {number} at
+ * @returns {boolean}
+ */
+function backgroundAt(parts, at) {
+    let lo = 0;
+    let hi = parts.length;
+    while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (parts[mid].start <= at) lo = mid + 1;
+        else hi = mid;
+    }
+    const part = parts[lo - 1];
+    return part !== undefined && at < part.end && part.background;
 }

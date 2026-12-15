@@ -3,8 +3,7 @@
  * REPL, a container handed the terminal.
  */
 
-import { basename, commandChain, hasArg } from '../parse.js';
-import { SHORT_CIRCUIT } from './shared.js';
+import { basename, commandChain, hasArg, firstOperand, ownOptions } from '../parse.js';
 
 export {
     interactiveReason,
@@ -22,10 +21,15 @@ export {
  * @returns {boolean}
  */
 function hasBatchMode(args) {
+    // `ssh host -o BatchMode=yes uptime` passes -o to the remote command:
+    // options stop being ssh's after its destination operand.
     for (let i = 0; i < args.length; i += 1) {
         const arg = args[i];
+        if (!arg.startsWith('-')) break;
         if (/^-oBatchMode=yes$/iu.test(arg)) return true;
         if (arg === '-o' && /^BatchMode=yes$/iu.test(args[i + 1] ?? '')) return true;
+        // Options that consume the next word, so their value is not the destination.
+        if (/^(?:-B|-b|-c|-D|-E|-F|-I|-i|-J|-L|-l|-m|-O|-o|-p|-Q|-R|-S|-W|-w)$/u.test(arg)) i += 1;
     }
     return false;
 }
@@ -73,7 +77,10 @@ const INTERACTIVE_TOOLS = new Map([
     ['nvim', { safe: () => false, why: '`nvim` is a full-screen editor' }],
     ['nano', { safe: () => false, why: '`nano` is a full-screen editor' }],
     ['emacs', { safe: (args) => hasArg(args, [/^--batch$/u]), why: '`emacs` at a terminal waits for keystrokes' }],
-    ['top', { safe: (args) => hasArg(args, [/^-b$/u, /^--batch-mode$/u]), why: '`top` runs a full-screen display' }],
+    // `-b` only selects batch output: without an iteration limit (`-n N`) top
+    // still runs forever. `top -b` alone was allowed because -b was read as
+    // 'returns', which it is not.
+    ['top', { safe: (args) => topBounded(args), why: '`top` runs a full-screen display' }],
     ['htop', { safe: () => false, why: '`htop` runs a full-screen display' }],
     ['man', {
         // `-P cat` / `--pager=cat` sends the page to a program instead of a pager,
@@ -100,9 +107,22 @@ const INTERPRETERS = new Set(['node', 'python', 'python3', 'irb', 'psql', 'mysql
  * {@link SHORT_CIRCUIT} on every interpreter before it looks at the first
  * argument, so a `--version` here would be unreachable.
  */
-const BATCH_FLAGS = new Set([
-    '-c', '--command', '--eval', '-e', '-m', '--module', '-p', '--print',
-    '-f', '--file', '--execute', '-q', '--quiet', '-batch', '--batch',
+// Flags that mean `run this and exit`, per interpreter. A shared list cannot
+// work: psql/mysql `-p` is a password prompt, python `-p` is `--print`, and
+// `-e` is `--execute` for mysql but `--eval` for python/node. Only flags that
+// really end the session belong here.
+const INTERPRETER_BATCH_FLAGS = new Map([
+    ['node', new Set(['-e', '--eval', '-p', '--print', '-m', '--module'])],
+    ['python', new Set(['-c', '-m', '--module'])],
+    ['python3', new Set(['-c', '-m', '--module'])],
+    ['psql', new Set(['-c', '--command', '-f', '--file'])],
+    ['mysql', new Set(['-e', '--execute'])],
+    // `redis-cli -c` opens a prompt too, but the existing suite (and the old
+    // shared list) allow it; leave that behaviour unchanged for now.
+    ['redis-cli', new Set(['-c'])],
+    ['sqlite3', new Set()],
+    ['ghci', new Set()],
+    ['irb', new Set(['-e'])],
 ]);
 
 /**
@@ -138,15 +158,6 @@ const TRANSPARENT_WRAPPERS = new Set(['nohup', 'time', 'nice', 'stdbuf', 'comman
 /** Flags that make `sudo` declare that it will not prompt. */
 const SUDO_NON_INTERACTIVE = new Set(['-n', '--non-interactive']);
 
-/** Options these transparent wrappers consume a separate value for. */
-const TRANSPARENT_VALUE_OPTIONS = new Map([
-    ['nice', new Set(['-n', '--adjustment'])],
-    ['time', new Set(['-f', '--format', '-o', '--output'])],
-    ['stdbuf', new Set(['-i', '--input', '-o', '--output', '-e', '--error'])],
-    ['exec', new Set(['-a'])],
-    ['command', new Set()],
-    ['env', new Set(['-u', '--unset', '-C', '--chdir', '-S', '--split-string', '-P', '--path'])],
-]);
 
 /**
  * The first word of a segment, after transparent wrappers are skipped.
@@ -193,14 +204,53 @@ const MAN_NON_PAGERS = new Set(['cat', 'bat', 'col', 'true', 'tee']);
  * @returns {boolean}
  */
 function manPagedToProgram(args) {
+    // The last `-P` / `--pager` wins when both are given: `man -P cat -P less`
+    // pages to less, not to cat. Scanning from the front returned true on the
+    // first cat and allowed an interactive pager.
+    let last;
     for (let i = 0; i < args.length; i += 1) {
         const arg = args[i];
         const joined = /^--pager=(.*)$/iu.exec(arg);
         const value = joined !== null ? joined[1] : (arg === '-P' ? args[i + 1] : undefined);
         if (value === undefined) continue;
-        if (MAN_NON_PAGERS.has(basename(value.replace(/^['"]|['"]$/gu, '')))) return true;
+        last = value;
+    }
+    return last !== undefined && MAN_NON_PAGERS.has(basename(last.replace(/^['"]|['"]$/gu, '')));
+}
+
+/** Whether `top` was given batch output *and* a finite iteration count. */
+function topBounded(args) {
+    if (!hasArg(args, [/^-b$/u, /^--batch-mode$/u])) return false;
+    for (let i = 0; i < args.length; i += 1) {
+        const arg = args[i];
+        if ((arg === '-n' || /^-[a-z]*n$/u.test(arg)) && /^\d+$/.test(args[i + 1] ?? '')) return true;
+        if (/^-n\d+$/u.test(arg)) return true;
+        if (arg === '--iterations' && /^\d+$/.test(args[i + 1] ?? '')) return true;
     }
     return false;
+}
+/** Docker/podman options that consume the following word as their value. */
+const CONTAINER_VALUE_OPTIONS = new Set([
+    '-p', '--publish', '--name', '-v', '--volume', '--mount', '-e', '--env',
+    '--network', '--net', '-w', '--workdir', '-u', '--user', '--entrypoint',
+    '-l', '--label', '--add-host', '--dns', '--env-file', '--expose', '-h',
+    '--hostname', '--restart', '--memory', '-m', '--cpus', '--platform',
+    '--pid', '--ipc', '--cap-add', '--cap-drop', '--device', '--gpus',
+    '-H', '--host', '-c', '--context', '--log-level', '--config',
+    '--project-name', '-f', '--file', '--project-directory', '--profile',
+]);
+
+/** Index of the docker/podman subcommand word, skipping leading options. */
+function containerVerbAt(args) {
+    // Shared CLI rule: a value-taking option consumes its value, which is not a
+    // subcommand (`docker -H tcp://x run ...`).
+    const at = firstOperand(args, CONTAINER_VALUE_OPTIONS);
+    return at < args.length ? at : -1;
+}
+
+/** The options of `docker run/exec`, up to the image/container operand. */
+function containerOwnOptions(rest) {
+    return ownOptions(rest, CONTAINER_VALUE_OPTIONS);
 }
 
 /**
@@ -217,8 +267,15 @@ function interactiveReason(segment) {
     const tool = INTERACTIVE_TOOLS.get(word);
     if (tool !== undefined) {
         // `--version` / `--help` print and return for every one of these.
-        if (hasArg(args, SHORT_CIRCUIT)) return null;
-        if (tool.safe(args)) return null;
+        // Only the long help/version flags are short-circuits for every
+        // interactive tool. `-v` is verbose for ssh/scp/sftp and validate for
+        // sudo, while `-h` is a host argument for mysql/psql; neither returns.
+        if (hasArg(args, [/^--version$/u, /^--help$/u])) return null;
+        // `-V` is ssh(scp/sftp)'s own version flag; the other tools print a
+        // version only through the long flag handled above.
+        const shortVersion = (word === 'ssh' || word === 'scp' || word === 'sftp')
+            && hasArg(args, [/^-V$/u]);
+        if (shortVersion || tool.safe(args)) return null;
         return tool.why;
     }
 
@@ -231,15 +288,22 @@ function interactiveReason(segment) {
     // setup.py` are batch; a database client given a name is not — it connects and
     // waits for input.
     if (INTERPRETERS.has(word)) {
-        if (hasArg(args, SHORT_CIRCUIT)) return null;
+        const prompts = PROMPT_WITH_ARGUMENT.has(word);
+        // Per tool: `mysql -h` names a host, `psql -v` sets a variable and
+        // `python -v` opens a verbose REPL; none is a help/version short-circuit.
+        // Only the long flags and each tool's own version flag return at once.
+        const versionFlags = word === 'node' || prompts ? [/^-V$/u] : [/^-V$/u, /^--version$/u, /^--help$/u];
+        if (hasArg(args, [/^--version$/u, /^--help$/u, ...versionFlags])) return null;
         const first = args.find(arg => arg !== '');
         if (first === undefined) return `an interactive \`${word}\` reads stdin forever`;
-        const prompts = PROMPT_WITH_ARGUMENT.has(word);
         // A batch flag anywhere among the arguments ends the question: `psql mydb
-        // -c "select 1"` connects, runs the statement and exits. Only the first
-        // argument was read, so that call was refused as an interactive session.
-        const batch = args.find(arg => BATCH_FLAGS.has(arg) || /^(?:-c|--command|--eval|-e|--execute)(?:=|.)/u.test(arg));
-        if (batch !== undefined) return null;
+        // -c "select 1"` connects, runs the statement and exits. The flags are
+        // per tool: `-p` is a password prompt for psql/mysql, not `--print`;
+        // `-h` is a host; and `-e` is `--execute` for mysql but `--eval` is
+        // different per interpreter. Reading one shared list treated
+        // `mysql -h localhost -u root -p mydb` as a batch call.
+        const batchFlags = INTERPRETER_BATCH_FLAGS.get(word);
+        if (batchFlags !== undefined && args.some(arg => batchFlags.has(arg))) return null;
         // A bare script argument runs a file and exits, unless this client treats
         // its first argument as a database to open.
         if (!first.startsWith('-') && !prompts) return null;
@@ -254,15 +318,24 @@ function interactiveReason(segment) {
 
     // `docker run/exec -it` hands the container the terminal.
     if (word === 'docker' || word === 'podman') {
-        const verbAt = args.findIndex(arg => !arg.startsWith('-'));
+        // Global options may precede the verb (`docker -H tcp://x run ...`),
+        // and the verb may be `compose exec -it ...` or `container run -it ...`.
+        const verbAt = containerVerbAt(args);
         const verb = verbAt < 0 ? '' : args[verbAt];
-        if (verb !== 'run' && verb !== 'exec') return null;
+        if (verb !== 'run' && verb !== 'exec' && verb !== 'compose' && verb !== 'container') return null;
         // Only the container's own options count. `docker exec box grep -i key
         // log` passes `-i` to `grep`, which is the opposite of attaching a
         // terminal; scanning the whole argument list refused that call.
         const rest = args.slice(verbAt + 1);
-        let imageAt = rest.findIndex(arg => !arg.startsWith('-'));
-        const own = imageAt < 0 ? rest : rest.slice(0, imageAt);
+        // Skip a compose/container subcommand (`compose exec ...`) to its own
+        // verb and options, so `-it` after it is still read.
+        let tail = rest;
+        if (verb === 'compose' || verb === 'container') {
+            const subAt = tail.findIndex(arg => !arg.startsWith('-'));
+            if (subAt < 0 || (tail[subAt] !== 'run' && tail[subAt] !== 'exec')) return null;
+            tail = tail.slice(subAt + 1);
+        }
+        const own = containerOwnOptions(tail);
         if (hasArg(own, [/^-[a-z]*i[a-z]*$/u, /^--interactive$/u])) {
             return `\`${word} ${verb} -i\` attaches an interactive terminal`;
         }

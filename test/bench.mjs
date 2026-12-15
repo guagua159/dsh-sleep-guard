@@ -47,6 +47,9 @@ export function runBenchLayer() {
             ['unterminated block comments', 'literal text <# '.repeat(4096), 25],
             ['dense quotes', ' "ok"'.repeat(13107), 100],
             ['many Start-Sleep mentions', 'echo Start-Sleep 30; '.repeat(3121), 50],
+            // Command-position Start-Sleep matches: the whole-text pass must
+            // not rescan every segment for every match (measured ~62 ms at 60 KB).
+            ['many Start-Sleep commands', 'Start-Sleep 1; '.repeat(4000), 15],
         ];
         for (const [label, command, ceiling] of SHAPES) {
             findBlocking(command);

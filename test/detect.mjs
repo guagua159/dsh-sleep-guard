@@ -105,6 +105,7 @@ const INTERACTIVE = [
     ['editor', 'emacs --batch -l x.el', 'ALLOW'],
     ['monitor', 'top', 'BLOCK'],
     ['monitor', 'top -b -n 1', 'ALLOW'],
+    ['monitor', 'top -b', 'BLOCK'],
     // A REPL reads stdin forever; the one-shot forms do not.
     ['repl', 'python', 'BLOCK'],
     ['repl', 'python3', 'BLOCK'],
@@ -153,6 +154,22 @@ const INTERACTIVE = [
     ['ssh', 'scp -o "BatchMode=yes" a b', 'ALLOW'],
     ['pager', 'man -P "cat" ls', 'ALLOW'],
     ['pager', 'man --pager="cat" ls', 'ALLOW'],
+    ['pager', 'man -P cat -P less ls', 'BLOCK'],
+    ['ssh', 'ssh host -o BatchMode=yes uptime', 'BLOCK'],
+    // --- round 1 regressions: interactive detection gaps ---
+    ['other', `bash -c 'vim notes.txt; echo done'`, 'BLOCK'],
+    ['ssh', 'ssh -v host', 'BLOCK'],
+    ['ssh', 'ssh -V', 'ALLOW'],
+    ['sudo', 'sudo -v', 'BLOCK'],
+    ['container', 'docker run -p 8080:80 -it ubuntu bash', 'BLOCK'],
+    ['container', 'docker run --name web -it ubuntu bash', 'BLOCK'],
+    ['container', 'docker run -v /tmp:/app -it node:18 bash', 'BLOCK'],
+    ['container', 'docker run -e FOO=1 -it ubuntu bash', 'BLOCK'],
+    ['container', 'docker compose exec -it app sh', 'BLOCK'],
+    ['container', 'docker -H tcp://x run -it ubuntu bash', 'BLOCK'],
+    ['repl', 'psql -v ON_ERROR_STOP=1 mydb', 'BLOCK'],
+    ['repl', 'mysql -h localhost -u root -p mydb', 'BLOCK'],
+    ['repl', 'mysql -h localhost -u root -e "select 1" mydb', 'ALLOW'],
 ];
 
 /** Detector cases: category, command line, expected verdict. */
@@ -184,6 +201,28 @@ const DETECT = [
     ['sleep', 'sleep 300 &> out.log', 'BLOCK'],
     ['sleep', 'sleep 300 &>> out.log', 'BLOCK'],
     ['sleep', 'echo a; sleep 300 > log', 'BLOCK'],
+    // --- round 1 regressions: quoted nested payloads, input redirects, Start-Sleep args ---
+    ['sleep', `bash -c 'sleep 30; echo hi'`, 'BLOCK'],
+    ['sleep', 'bash -c "sleep 30 && echo hi"', 'BLOCK'],
+    ['sleep', `bash -c 'sleep 30\necho hi'`, 'BLOCK'],
+    ['sleep', `/bin/bash -c 'sleep 30'`, 'BLOCK'],
+    ['sleep', `bash -lc 'sleep 30'`, 'BLOCK'],
+    ['sleep', `pwsh -NoProfile -Command 'sleep 30'`, 'BLOCK'],
+    ['sleep', 'sleep 30 < /dev/null', 'BLOCK'],
+    ['sleep', 'sleep 30 </dev/null', 'BLOCK'],
+    ['sleep', 'Start-Sleep 30 < file', 'BLOCK'],
+    ['sleep', `echo '$(sleep 30)'`, 'ALLOW'],
+    ['sleep', `echo '\`sleep 30\`'`, 'ALLOW'],
+    ['sleep', 'echo "$(sleep 30)"', 'BLOCK'],
+    ['powershell', '(Start-Sleep -Seconds 30)', 'BLOCK'],
+    ['powershell', '@(Start-Sleep -Seconds 30)', 'BLOCK'],
+    ['powershell', 'Start-Sleep -Seconds 30 -ErrorAction SilentlyContinue', 'BLOCK'],
+    ['powershell', 'Start-Sleep -Seconds 30 -ErrorAction Stop', 'BLOCK'],
+    ['powershell', 'if ($true) { $env:X = Start-Sleep 20 }', 'BLOCK'],
+    ['powershell', 'if ($true) { $a.b = Start-Sleep 20 }', 'BLOCK'],
+    ['ping', 'ping -t -n 4 127.0.0.1', 'BLOCK', 'win32'],
+    ['ping', 'ping -n 4 127.0.0.1', 'ALLOW', 'win32'],
+    ['procwait', 'Start-Process pwsh -ArgumentList "-Wait"', 'ALLOW'],
     // A `>` inside quotes or a comparison is data, and `-gt` is not a redirect.
     ['sleep', 'echo "a > b"', 'ALLOW'],
     ['sleep', 'Write-Output a > b', 'ALLOW'],
@@ -383,6 +422,10 @@ const DETECT = [
     // `--help` after `serve` never starts a server.
     ['server', 'webpack serve --help', 'ALLOW'],
     ['server', 'webpack serve --version', 'ALLOW'],
+    ['server', 'pnpm -C app dev', 'BLOCK'],
+    ['server', 'npm --prefix web run dev', 'BLOCK'],
+    ['server', 'yarn --cwd web dev', 'BLOCK'],
+    ['server', 'vite --config vite.config.ts build', 'ALLOW'],
     ['server', 'webpack serve -h', 'ALLOW'],
     ['server', 'vite preview --help', 'ALLOW'],
     ['server', 'nodemon app.js --help', 'ALLOW'],
@@ -545,6 +588,8 @@ const DETECT = [
     ['loop', 'for m in "" "-M:8G" "-M:20G"; do echo $m; done', 'ALLOW'],
     // Below the threshold in total, and a body the guard cannot measure.
     ['loop', 'for i in $(seq 1 40); do sleep 0.2; done', 'ALLOW'],
+    ['loop', 'for i in {1..40}; do sleep 1; done', 'BLOCK'],
+    ['loop', 'for i in {1..10}; do sleep 1; done', 'ALLOW'],
     ['loop', 'for i in 1 2 3 4 5 6; do ./bench.exe --selftest; done', 'ALLOW'],
     // The sleep may be the condition: the check itself is the delay, and the
     // loop never ends because nothing changes between passes.
@@ -568,9 +613,14 @@ const DETECT = [
     // reused through `test()` kept its lastIndex and missed it).
     ['loop', 'for i in $(seq 1 40); do sleep 5 & echo $i; done; for j in $(seq 1 40); do sleep 5 & wait; done', 'BLOCK'],
     ['loop', 'while true; do sleep 30 & done; wait', 'BLOCK'],
-    // The body ends at the first `done`: a nested loop's sleep is the outer
-    // loop's own when it follows the inner `done`.
+    // A nested loop's `done` does not end the outer body: pairing is by depth,
+    // and the outer multiplier still applies to a sleep after the inner `done`.
     ['loop', 'for i in $(seq 1 40); do for f in a b; do echo $f; done; sleep 30; done', 'BLOCK'],
+    // nested loop pairing: the inner `done` must not end the outer body
+    ['loop', 'for i in $(seq 1 2); do for f in a b; do echo $f; done; sleep 15; done', 'BLOCK'],
+    ['loop', 'for i in $(seq 1 2); do for j in 1 2; do echo $j; done; sleep 10; done', 'BLOCK'],
+    ['loop', 'for i in 1 2; do for j in 1 2; do echo $j; done; sleep 5; done', 'ALLOW'],
+    ['loop', 'for i in 1 2; do for j in 1 2; do sleep 5; done; done', 'BLOCK'],
     ['loop', 'for i in $(seq 1 40); do if [ -f x ]; then break; fi; sleep 30; done', 'BLOCK'],
     // A commented-out loop is not a loop. The whole-text match runs before
     // segmentation, so without the comment pass a `# while true; …` line was

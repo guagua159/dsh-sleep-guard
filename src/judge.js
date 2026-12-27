@@ -190,7 +190,7 @@ function nestedOf(command) {
     // runner's payload option (`-c`, `-lc`, `-Command`). Every other command
     // used to pay a second full preprocessing pass (here-strings, heredocs,
     // redirections, comments) for an answer this gate rules out in one scan.
-    if (!/[$`]|(?:^|\s)-{1,2}[a-z-]*c(?:ommand)?\b/iu.test(command)) return '';
+    if (!/[$`]|(?:^|\s)-{1,2}[a-z-]*c/iu.test(command)) return '';
     const scoped = command.length > MAX_SCAN_CHARS ? command.slice(0, MAX_SCAN_CHARS) : command;
     const text = dropComments(dropRedirections(dropHeredocs(dropHereStrings(scoped))));
     return nestedCommands(text);
@@ -249,38 +249,34 @@ function blockingIn(text, minSeconds, platform = process.platform) {
     // Reading a `wait` by its position instead of by its operand made every
     // earlier backgrounded job look joined: `sleep 20 & wait %2` was refused even
     // though `%2` names a job the command never started.
-    const joiners = [];
-    for (let index = 0; index < parts.length; index += 1) {
-        const part = parts[index];
-        if (part.background || PID_WAIT.test(part.text)) continue;
-        if (BARE_WAIT.test(part.text)) joiners.push({ index, reach: 'all' });
-        else if (LAST_JOB_WAIT.test(part.text)) joiners.push({ index, reach: 'last' });
+    // Two linear passes compute which backgrounded segments a later joiner reaches.
+    const bgAt = new Int32Array(parts.length);
+    const reachedByBare = new Uint8Array(parts.length);
+    const joinedFlags = new Uint8Array(parts.length);
+    let jobs = 0;
+    let lastJobIndex = -1;
+    for (let i = 0; i < parts.length; i += 1) {
+        const part = parts[i];
+        if (part.background) {
+            bgAt[++jobs] = i;
+            lastJobIndex = i;
+            continue;
+        }
+        if (PID_WAIT.test(part.text)) continue;
+        if (BARE_WAIT.test(part.text)) reachedByBare[i] = 1;
+        else if (LAST_JOB_WAIT.test(part.text) && lastJobIndex >= 0) joinedFlags[lastJobIndex] = 1;
         else {
             const ordinal = /^\s*wait\s+%(\d+)\s*$/iu.exec(part.text);
-            if (ordinal !== null) joiners.push({ index, reach: 'nth', ordinal: Number(ordinal[1]) });
+            if (ordinal !== null && Number(ordinal[1]) >= 1 && Number(ordinal[1]) <= jobs) joinedFlags[bgAt[Number(ordinal[1])]] = 1;
         }
     }
-    // A backgrounded segment is judged only when a joiner after it can reach it.
-    const joined = (index) => {
-        for (const joiner of joiners) {
-            if (joiner.index <= index) continue;
-            if (joiner.reach === 'all') return true;
-            let ordinal = 0;
-            for (let i = 0; i < joiner.index; i += 1) {
-                if (!parts[i].background) continue;
-                ordinal += 1;
-                // `%N` counts job-table entries, so the Nth backgrounded segment
-                // is the one it names; an ordinal past the table names nothing.
-                if (joiner.reach === 'nth' && ordinal === joiner.ordinal && i === index) return true;
-                if (joiner.reach === 'last' && i === index) return true;
-            }
-        }
-        return false;
-    };
-    for (let index = 0; index < parts.length; index += 1) {
+    let bareAfter = false;
+    for (let i = parts.length - 1; i >= 0; i -= 1) {
+        bareAfter = bareAfter || reachedByBare[i] === 1;
+        if (parts[i].background && bareAfter) joinedFlags[i] = 1;
+    }    for (let index = 0; index < parts.length; index += 1) {
         const { text: body, background } = parts[index];
-        // `cmd &` returns immediately, so it never holds the turn.
-        if (background && !joined(index)) continue;
+        if (background && !joinedFlags[index]) continue;
         const parsed = commandOf(body);
         if (parsed === null) continue;
         const { word, args } = parsed;

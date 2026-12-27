@@ -87,36 +87,24 @@ const POLL_MAX_KEY_CHARS = 4096;
  */
 function createPollCounter(limit, windowMs) {
     const runs = new Map();
-    // `limit + 1` is all the state the rule needs: the (limit+1)th run is the
-    // refusal, and nothing after it changes the verdict, so a key cannot grow
-    // past this even if an agent retries forever.
-    const keep = limit + 1;
-    return (command, now, scope = '') => {
-        if (typeof command !== 'string') return 0;
-        // The length is read before the normalising pass, so a generated blob
-        // longer than the cap is rejected without a full regex scan of it.
-        if (command.length > POLL_MAX_KEY_CHARS) return 0;
-        const normalised = command.replace(/\s+/gu, ' ').trim();
-        // A check is a short command. Capping the key at POLL_MAX_KEY_CHARS keeps
-        // the table bounded by bytes rather than by entries alone: 256 keys of
-        // 64 KiB was about 23 MB of retained text, and a generated blob that
-        // long is not a poll worth counting.
-        if (normalised === '' || normalised.length > POLL_MAX_KEY_CHARS) return 0;
-        const key = `${scope}\u0000${normalised}`;
-        let times = runs.get(key);
-        if (times === undefined) {
-            if (runs.size >= POLL_MAX_TRACKED) runs.clear();
-            times = [];
-            runs.set(key, times);
+    let pending = null;
+    // Only ALLOWED runs are written into the table: refused retries never push,
+    // so an agent retrying cannot extend its own lockout past the window.
+    return (command, now, scope = '', commit = false) => {
+        if (commit && pending !== null) {
+            pending.times.push(now);
+            runs.set(pending.key, pending.times);
+            pending = null;
+            return 0;
         }
-        // Drop anything older than the window before counting, so the array cannot
-        // grow without bound on a command that runs many times a day.
-        const fresh = times.filter(t => now - t <= windowMs);
-        // A refused repeat is not recorded: the caller passes the same key back
-        // only for runs it allowed, and a key already at its cap stops growing.
-        if (fresh.length < keep) fresh.push(now);
-        runs.set(key, fresh);
-        return fresh.length;
+        pending = null;
+        if (typeof command !== 'string' || command.length > POLL_MAX_KEY_CHARS) return 0;
+        const normalised = command.replace(/\s+/gu, ' ').trim();
+        if (normalised === '' || normalised.length > POLL_MAX_KEY_CHARS) return 0;
+        const key = scope + '\u0000' + normalised;
+        const times = (runs.get(key) ?? []).filter(t => now - t <= windowMs);
+        pending = { key, times };
+        return times.length + 1;
     };
 }
 
@@ -185,32 +173,17 @@ function createGuard(ctx, settings) {
     // gap negative and suppress every subsequent refusal line.
     let lastLogAt = -Infinity;
     let suppressed = 0;
-    let suppressedAt = -Infinity;
     const note = (reason) => {
         try {
             const now = performance.now();
             if (logged >= LOG_LIMIT || now - lastLogAt < LOG_GAP_MS) {
                 suppressed += 1;
-                // If suppression has lasted a while, emit one summary so a
-                // long run of refusals is still visible in the log. The summary
-                // is a log line like any other: it shares the total cap and the
-                // gap, so it cannot write past LOG_LIMIT or wake the logger
-                // up inside the gap it is meant to respect.
-                if (suppressed >= 8 && now - suppressedAt >= 5000
-                    && logged < LOG_LIMIT && now - lastLogAt >= LOG_GAP_MS) {
-                    logged += 1;
-                    lastLogAt = now;
-                    ctx.logger?.warn?.(`[dsh-sleep-guard] ${suppressed} refusal(s) not logged; last: ${reason}`);
-                    suppressed = 0;
-                    suppressedAt = now;
-                }
                 return;
             }
             logged += 1;
             lastLogAt = now;
             const tail = suppressed === 0 ? '' : ` (${suppressed} more refusal(s) not logged)`;
             suppressed = 0;
-            suppressedAt = now;
             ctx.logger?.warn?.(`[dsh-sleep-guard] refused ${reason}${tail}`);
         } catch {
             // A broken logger is not worth failing a tool call over.
@@ -255,18 +228,18 @@ function createGuard(ctx, settings) {
     // commands rather than one that trips the limit early.
     const pollCounters = new WeakMap();
     const unscopedPoll = pollRepeat > 0 ? createPollCounter(pollRepeat, pollWindowMs) : () => 0;
-    const countPoll = (exec, command, now) => {
+    const countPoll = (exec, command, now, commit = true) => {
         if (pollRepeat <= 0) return 0;
         const workdir = typeof exec?.arguments?.workdir === 'string' ? exec.arguments.workdir : '';
         const scope = `${typeof exec?.name === 'string' ? exec.name : ''}\u0000${workdir}`;
         const agent = exec?.agent;
-        if (agent === null || (typeof agent !== 'object' && typeof agent !== 'function')) return unscopedPoll(command, now, scope);
+        if (agent === null || (typeof agent !== 'object' && typeof agent !== 'function')) return unscopedPoll(command, now, scope, commit);
         let counter = pollCounters.get(agent);
         if (counter === undefined) {
             counter = createPollCounter(pollRepeat, pollWindowMs);
             pollCounters.set(agent, counter);
         }
-        return counter(command, now, scope);
+        return counter(command, now, scope, commit);
     };
     const guardDisposer = ctx.tools.guard((exec) => {
         try {
@@ -344,7 +317,8 @@ function createGuard(ctx, settings) {
             // shape this rule is about. A monotonic reading times the window, so a
             // wall-clock adjustment cannot move it.
             if (pollRepeat > 0 && !backgrounded) {
-                const repeats = countPoll(exec, command, performance.now());
+                const now = performance.now();
+                const repeats = countPoll(exec, command, now, false);
                 if (repeats > pollRepeat) {
                     note(`a command repeated ${repeats} times in ${Math.round(pollWindowMs / 1000)}s`);
                     return `Refusing to run the same command ${repeats} times in `
@@ -352,6 +326,7 @@ function createGuard(ctx, settings) {
                         + 'Wait properly instead — start the work with run_in_background and collect it '
                         + `with job_output, or end the turn and let the completion notice wake you.${countTail(exec)}`;
                 }
+                countPoll(exec, command, now, true);
             }
             return undefined;
         } catch (error) {

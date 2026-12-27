@@ -55,59 +55,37 @@ function toSeconds(text) {
  * @param {string[]} args
  * @returns {number | null} seconds, or null when no literal delay is present.
  */
-function sleepSeconds(args) {
-    let total = 0;
-    let found = false;
-    for (const token of args) {
-        if (token.startsWith('-')) continue; // unrelated flag, fail open on its intent
-        const seconds = toSeconds(token);
-        if (seconds === null) return null;
-        total += seconds;
-        found = true;
-    }
-    return found ? total : null;
-}
-
-/**
- * The foreground delay a PowerShell `Start-Sleep` / `sleep` alias asks for.
- *
- * Handles the flag form (`-Seconds 60`, `-Milliseconds:30000`, the `-s` / `-m`
- * prefixes PowerShell allows), the positional form (`Start-Sleep 60`) and the
- * other parameters (`-ErrorAction Stop`, `-Verbose`): their values are not
- * duration operands, so unknown words are skipped rather than ending the sum.
- * Kept separate from {@link sleepSeconds} because the two syntaxes disagree
- * exactly there — a shared `lenient` switch hid which caller got which rule.
- *
- * @param {string[]} args
- * @returns {number | null} seconds, or null when no literal delay is present.
- */
-function startSleepSeconds(args) {
+function parseSleep(args, psMode) {
     let total = 0;
     let found = false;
     for (let i = 0; i < args.length; i += 1) {
         const token = args[i];
-        let matched = false;
-        for (const [pattern, scale] of [[SECOND_FLAG, 1], [MILLI_FLAG, 0.001]]) {
-            const match = pattern.exec(token);
-            if (match === null) continue;
-            const value = match[1] ?? args[i + 1];
-            const seconds = toSeconds(value);
-            if (seconds === null) return null;
-            total += seconds * scale;
-            if (match[1] === undefined) i += 1; // flag consumed its separate value
-            found = true;
-            matched = true;
-            break;
-        }
-        if (matched) continue;
-        if (token.startsWith('-')) continue; // unrelated parameter, fail open on its intent
+        if (psMode) {
+            let matched = false;
+            for (const [pattern, scale] of [[SECOND_FLAG, 1], [MILLI_FLAG, 0.001]]) {
+                const match = pattern.exec(token);
+                if (match === null) continue;
+                const seconds = toSeconds(match[1] ?? args[i + 1]);
+                if (seconds === null) return null;
+                total += seconds * scale;
+                if (match[1] === undefined) i += 1;
+                found = true;
+                matched = true;
+                break;
+            }
+            if (matched || token.startsWith('-')) continue;
+        } else if (token.startsWith('-')) continue;
         const seconds = toSeconds(token);
-        if (seconds === null) continue; // another parameter value, not a duration
+        if (seconds === null) { if (!psMode) return null; continue; }
         total += seconds;
         found = true;
     }
     return found ? total : null;
 }
+/** POSIX `sleep` sums literal operands and fails open on any unknown word. */
+function sleepSeconds(args) { return parseSleep(args, false); }
+/** PowerShell `Start-Sleep` / `sleep` alias accepts flag forms and extra parameters. */
+function startSleepSeconds(args) { return parseSleep(args, true); }
 
 /** `ping` flags that bound the run: a numeric count, joined or separate. */
 const PING_COUNT_FLAGS = new Set(['-c', '-n', '--count']);
@@ -191,14 +169,6 @@ function pingBounded(args, platform) {
  * @returns {boolean} whether the invocation waits without a ceiling.
  */
 function unboundedProcessWait(word, args) {
-    // `-Wait` alone waits; `-Wait:$false` / `-Wait:0` does not, and `-Wait:$true`
-    // does. Reading the joined value keeps the two apart.
-    const hasFlag = (name) => args.some((arg) => {
-        const match = new RegExp(`^-${name}(?::(\\S+))?$`, 'iu').exec(arg);
-        if (match === null) return false;
-        const value = match[1];
-        return value === undefined || !/^(?:\$false|0|false)$/iu.test(value);
-    });
     const hasTimeout = () => {
         for (let i = 0; i < args.length; i += 1) {
             if (/^-Timeout(?::(\d+))?$/iu.test(args[i])) return true;
@@ -466,6 +436,7 @@ function* loopPassages(text) {
             word: head.word,
             header: text.slice(head.end, doToken.at),
             body: text.slice(doToken.end, done.at),
+            headStart: head.at,
             bodyStart: doToken.end,
             bodyEnd: done.at,
         };
@@ -560,7 +531,8 @@ function sleepTotal(text, waits = false) {
         // cannot read ends the sum for that call rather than guessing at it.
         let amount = toSeconds(`${sleep[1]}${sleep[2] ?? ''}`);
         if (amount === null) continue;
-        for (const operand of rest.split(/[\s;&|)]/u)) {
+        const argsText = rest.split(/[;&|\r\n)]/u, 1)[0];
+        for (const operand of argsText.split(/\s+/u)) {
             if (operand === '') continue;
             const more = toSeconds(operand);
             if (more === null) break;
@@ -631,20 +603,22 @@ function loopReason(text, minSeconds) {
         // multiplied by the nested loop's own iteration count, not by the outer
         // count as well (`for 2 x for 2 x sleep 5` must not read as 4 x 10).
         let maskedBody = body;
-        for (let j = 0; j < loops.length; j += 1) {
-            if (j === i) continue;
-            const inner = loops[j];
-            if (inner.bodyStart >= bodyStart && inner.bodyEnd <= bodyEnd) {
-                const from = inner.bodyStart - bodyStart;
-                const to = inner.bodyEnd - bodyStart;
-                maskedBody = maskedBody.slice(0, from) + ' '.repeat(to - from) + maskedBody.slice(to);
-            }
-        }
         let nestedTotal = 0;
-        for (let j = i + 1; j < loops.length; j += 1) {
-            if (loops[j].bodyStart >= bodyStart && loops[j].bodyEnd <= bodyEnd) {
-                nestedTotal += subtotal[j] ?? 0;
+        for (let j = 0; j < loops.length; j += 1) {
+            const inner = loops[j];
+            if (j === i || inner.headStart < bodyStart || inner.bodyEnd > bodyEnd) continue;
+            // Only DIRECT children contribute their subtotal (a deeper child's
+            // subtotal is already inside its parent's subtotal); mask the whole
+            // child loop including its header out of the body text.
+            let parented = false;
+            for (let k = i; k < j; k += 1) {
+                if (k !== i && loops[k].headStart <= inner.headStart && loops[k].bodyEnd >= inner.bodyEnd
+                    && loops[k].bodyStart <= inner.headStart) { parented = true; break; }
             }
+            const from = inner.headStart - bodyStart;
+            const to = inner.bodyEnd - bodyStart;
+            maskedBody = maskedBody.slice(0, from) + ' '.repeat(to - from) + maskedBody.slice(to);
+            if (!parented) nestedTotal += subtotal[j] ?? 0;
         }
         const perPass = (sleepTotal(maskedBody, waits) ?? 0) + (sleepTotal(header, waits) ?? 0) + nestedTotal;
         if (perPass === 0) continue;

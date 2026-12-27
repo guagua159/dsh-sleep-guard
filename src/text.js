@@ -316,16 +316,10 @@ function dropRedirections(text) {
         // Descriptor duplications carry no target.
         .replace(/\d*>&\d*/gu, ' ')
         .replace(/<\d*&/gu, ' ')
-        // Input redirections (`< file`, `0< file`) are removed with their
-        // target too: `sleep 30 < /dev/null` still waits 30 seconds. `<<`
-        // opens a heredoc (already blanked), `<(…)` is a process substitution
-        // and `<#` opens a PowerShell block comment; none is touched. Output
-        // redirections follow.
         .replace(/(^|\s)\d*<(?!<|\(|#)\s*\S+/gu, '$1 ')
-        // Everything else redirects to a file or a variable, and the target is
-        // dropped with the operator: `sleep 300 &> out.log` waits five minutes
-        // just as `sleep 300 > out.log` does. `&&` is not a redirect — the
-        // operator needs a `>` — so a background `&` is untouched.
+        // Glued `&>` (`sleep 30&>/dev/null`) still sleeps: the digits before `&`
+        // are operands, not an fd number, so keep the word and drop only `&>` + target.
+        .replace(/(\S)&>>?\s*\S+/gu, '$1 ')
         .replace(/(^|\s)(?:\d*&>>?|\d*>>?)\s*\S+/gu, '$1 '));
 }
 
@@ -412,70 +406,40 @@ function dropComments(text) {
 }
 
 /**
- * The text with single-quoted passages blanked out.
- *
- * A shell does not expand `$(...)` or backticks inside single quotes, so
- * `echo '$(sleep 30)'` runs no sleep. `stripQuoted` keeps one-word quoted
- * values for the ordinary detectors; the substitution pass must instead look
- * at the text the shell would really expand. Double-quoted passages stay.
- *
- * @param {string} text
- * @returns {string}
+ * One pass over a command line with its quotes: returns the text with
+ * single-quoted literals blanked (so `$(…)` inside single quotes is not read
+ * as a substitution, while double quotes still allow it and \" stays literal)
+ * and the segments split only on separators outside quotes.
  */
-function withoutSingleQuoted(text) {
-    let out = '';
-    let i = 0;
-    while (i < text.length) {
-        if (text[i] !== "'") {
-            out += text[i];
-            i += 1;
-            continue;
-        }
-        const closing = text.indexOf("'", i + 1);
-        if (closing < 0) {
-            out += text.slice(i);
-            break;
-        }
-        out += ' '.repeat(closing - i + 1);
-        i = closing + 1;
-    }
-    return out;
-}
-
-/**
- * The segments of a raw command line, split on separators outside quotes.
- *
- * `segments()` runs on quote-stripped text and may split anywhere; the runner
- * payload pass needs the quoted segment in one piece so its closing quote is
- * still there. An unpaired quote keeps the rest in one segment, as the shell
- * does.
- *
- * @param {string} text
- * @returns {{ text: string }[]}
- */
-function quotedSegments(text) {
-    const out = [];
+function quoteScan(text) {
+    let literal = '';
+    const segs = [];
     let start = 0;
     let quote = '';
     for (let i = 0; i < text.length; i += 1) {
         const char = text[i];
-        if (quote !== '') {
-            if (char === quote) quote = '';
+        if (char === '\\' && quote !== "'" && i + 1 < text.length) {
+            literal += char + text[i + 1];
+            i += 1;
             continue;
         }
-        if (char === '"' || char === "'") {
-            quote = char;
+        if (quote === "'") {
+            if (char === "'") quote = '';
+            literal += ' ';
             continue;
         }
-        if (char === ';' || char === '|' || char === '&' || char === '\r' || char === '\n') {
+        if (quote !== '"' && char === "'") { quote = "'"; literal += ' '; continue; }
+        if (char === '"') quote = quote === '"' ? '' : '"';
+        literal += char;
+        if (quote === '' && (char === ';' || char === '|' || char === '&' || char === '\r' || char === '\n')) {
             const body = text.slice(start, i).trim();
-            if (body !== '') out.push({ text: body });
+            if (body !== '') segs.push(body);
             start = i + 1;
         }
     }
     const tail = text.slice(start).trim();
-    if (tail !== '') out.push({ text: tail });
-    return out;
+    if (tail !== '') segs.push(tail);
+    return { literal, segs };
 }
 
 /**
@@ -498,7 +462,7 @@ function nestedCommands(text, depth = 0) {
     // runs no sleep. The bracket is scanned from the text with single-quoted
     // spans blanked out, so only a substitution the shell would really run is
     // read. Double quotes are kept, because `echo "$(sleep 30)"` does run it.
-    const substitutionText = withoutSingleQuoted(text);
+    const { literal: substitutionText, segs } = quoteScan(text);
     for (const match of substitutionText.matchAll(/\$\(([^()]*)\)/gu)) {
         found.push(match[1]);
     }
@@ -528,7 +492,7 @@ function nestedCommands(text, depth = 0) {
     // `segments()` splits on them inside the quoted passage and leaves the
     // payload without its closing quote, so the quoted payload was never read.
     // Split only on separators outside quotes here.
-    for (const { text: segment } of quotedSegments(text)) {
+    for (const segment of segs) {
         // Keep line breaks inside a quoted payload: `bash -c 'sleep 30\necho hi'`
         // uses the newline as a command separator, and joining words with spaces
         // would turn `sleep 30` + `echo hi` into one sleep with three operands.
@@ -545,17 +509,25 @@ function nestedCommands(text, depth = 0) {
         let payloadAt = -1;
         for (let i = at + 1; i < words.length; i += 1) {
             const option = words[i].toLowerCase();
-            if (option === '-c' || option === '-command' || /^-[a-z]*c$/u.test(option)) {
+            if (option === '-c' || option === '-command' || /^-[a-z]*c[a-z]*$/u.test(option)) {
                 payloadAt = i + 1;
                 break;
             }
+            if (option === '-o' || option === '-O' || option === '-O') { i += 1; continue; }
             if (!option.startsWith('-')) break;
         }
         if (payloadAt < 0) continue;
         const payload = words.slice(payloadAt).join(' ');
         if (payload === '') continue;
-        const quoted = /^(?:"([^"]*)"|'([^']*)')/u.exec(payload);
-        found.push(quoted === null ? payload : (quoted[1] ?? quoted[2] ?? ''));
+        const quote = payload[0];
+        if (quote === "'" || quote === '"') {
+            let close = -1;
+            for (let k = 1; k < payload.length; k += 1) {
+                if (quote === '"' && payload[k] === '\\') { k += 1; continue; }
+                if (payload[k] === quote) { close = k; break; }
+            }
+            found.push(payload.slice(1, close < 0 ? payload.length : close));
+        } else found.push(payload);
     }
     if (found.length === 0) return '';
     return found.map(inner => `${inner}\n${nestedCommands(inner, depth + 1)}`).join('\n');

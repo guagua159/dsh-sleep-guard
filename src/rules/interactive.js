@@ -220,14 +220,19 @@ function manPagedToProgram(args) {
 
 /** Whether `top` was given batch output *and* a finite iteration count. */
 function topBounded(args) {
-    if (!hasArg(args, [/^-b$/u, /^--batch-mode$/u])) return false;
+    let batch = false;
+    let count = false;
     for (let i = 0; i < args.length; i += 1) {
         const arg = args[i];
-        if ((arg === '-n' || /^-[a-z]*n$/u.test(arg)) && /^\d+$/.test(args[i + 1] ?? '')) return true;
-        if (/^-n\d+$/u.test(arg)) return true;
-        if (arg === '--iterations' && /^\d+$/.test(args[i + 1] ?? '')) return true;
+        if (arg === '--batch-mode') batch = true;
+        else if (arg === '--iterations' && /^\d+$/.test(args[i + 1] ?? '')) count = true;
+        else if (/^-[a-z0-9]+$/iu.test(arg)) {
+            if (arg.includes('b') || arg.includes('B')) batch = true;
+            const nAt = arg.indexOf('n');
+            if (nAt >= 0) count = /^\d+$/.test(arg.slice(nAt + 1) || args[i + 1] || '');
+        } else if (/^-n\d+$/.test(arg)) count = true;
     }
-    return false;
+    return batch && count;
 }
 /** Docker/podman options that consume the following word as their value. */
 const CONTAINER_VALUE_OPTIONS = new Set([
@@ -292,8 +297,7 @@ function interactiveReason(segment) {
         // Per tool: `mysql -h` names a host, `psql -v` sets a variable and
         // `python -v` opens a verbose REPL; none is a help/version short-circuit.
         // Only the long flags and each tool's own version flag return at once.
-        const versionFlags = word === 'node' || prompts ? [/^-V$/u] : [/^-V$/u, /^--version$/u, /^--help$/u];
-        if (hasArg(args, [/^--version$/u, /^--help$/u, ...versionFlags])) return null;
+        if (hasArg(args, [/^--version$/u, /^--help$/u, /^-V$/u])) return null;
         const first = args.find(arg => arg !== '');
         if (first === undefined) return `an interactive \`${word}\` reads stdin forever`;
         // A batch flag anywhere among the arguments ends the question: `psql mydb
@@ -331,7 +335,7 @@ function interactiveReason(segment) {
         // verb and options, so `-it` after it is still read.
         let tail = rest;
         if (verb === 'compose' || verb === 'container') {
-            const subAt = tail.findIndex(arg => !arg.startsWith('-'));
+            const subAt = firstOperand(tail, CONTAINER_VALUE_OPTIONS);
             if (subAt < 0 || (tail[subAt] !== 'run' && tail[subAt] !== 'exec')) return null;
             tail = tail.slice(subAt + 1);
         }

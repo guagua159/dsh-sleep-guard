@@ -393,6 +393,23 @@ const falsePositives = [];
     } finally {
         performance.now = realNow;
     }
+    // Sliding lockout: once every allowed run has left the window, repeated retries
+    // must not keep the key locked out on the strength of refused attempts alone.
+    const sliding = mountGuard({ pollRepeat: 2, pollWindowMs: 60000 });
+    const slideAgent = { id: 'slide' };
+    const slideCall = () => sliding({ name: 'pwsh', agent: slideAgent, arguments: { command: 'git status' } }) !== undefined;
+    const realNow2 = performance.now;
+    const clock2 = { now: 1000 };
+    performance.now = () => clock2.now;
+    const slideResults = [];
+    try {
+        slideCall(); clock2.now = 2000; slideCall(); clock2.now = 3000; slideCall();
+        for (let t = 63000; t <= 69000; t += 1500) { clock2.now = t; slideResults.push(slideCall()); }
+    } finally { performance.now = realNow2; }
+    const slidingOk = slideResults.join(',') === 'false,false,true,true,true';
+    bump('polling', slidingOk);
+    if (!slidingOk) failures.push({ category: 'polling', command: 'refused retries do not slide the lockout', expected: 'false,false,true,true,true (allowed twice after window, then limited normally)', actual: slideResults.join(','), detail: '' });
+
     const retryOk = duringLockout.every(v => v === true) && afterWindow === undefined;
     bump('polling', retryOk);
     if (!retryOk) failures.push({ category: 'polling', command: 'a refused repeat does not extend the lockout', expected: 'T,T,T,T then allowed', actual: `${duringLockout.map(v => (v ? 'T' : 'F')).join(',')} then ${afterWindow === undefined ? 'allowed' : 'refused'}`, detail: '' });

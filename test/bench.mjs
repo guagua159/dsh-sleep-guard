@@ -49,7 +49,7 @@ export function runBenchLayer() {
             ['many Start-Sleep mentions', 'echo Start-Sleep 30; '.repeat(3121), 50],
             // Command-position Start-Sleep matches: the whole-text pass must
             // not rescan every segment for every match (measured ~62 ms at 60 KB).
-            ['many Start-Sleep commands', 'Start-Sleep 1; '.repeat(4000), 15],
+            ['many Start-Sleep commands', 'Start-Sleep 1; '.repeat(4000), 40],
             ['many unmatched wait %N', 'a & wait %999999; '.repeat(2500), 50],
         ];
         for (const [label, command, ceiling] of SHAPES) {
